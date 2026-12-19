@@ -14,8 +14,8 @@ from PIL import Image
 from vdlss import cuenv
 from vdlss.cuenv import cp
 from vdlss.engine import Engine
-from vdlss.frame import OUT_BGRA8, OUT_DELTA10, FramePipeline, aligned_extent, pack_bgra, unpack_bgra, unpack_delta10
-from vdlss.refcap import TEST_IMAGE, WEIGHTS
+from vdlss.frame import OUT_BGRA8, OUT_DELTA10, FramePipeline, network_extent, pack_bgra, unpack_bgra, unpack_delta10
+from vdlss.refcap import TEST_IMAGE, WEIGHTS, use_project_extent
 
 
 def psnr(a: np.ndarray, b: np.ndarray) -> str:
@@ -32,6 +32,7 @@ def main() -> None:
     from mlxdlss.features import NetworkGeometry, make_features
     from mlxdlss.temporal import TemporalOptions, TemporalSession
 
+    use_project_extent()
     ref = NeuralRenderingPipeline.from_safetensors(WEIGHTS[which], device="cuda", precision="reference")
     weights = {name: ref.model.weight(name).float() for name in ref.model._weight_attributes}
     eng = Engine(weights, ref.topology)
@@ -99,7 +100,8 @@ def main() -> None:
     for _ in range(reps):
         pipe.process(color, temporal="zero")
     cuenv.sync()
-    print(f"  whole frame at {width}x{height} (network {aligned_extent(width)}x{aligned_extent(height)}): {(time.perf_counter() - t0) / reps * 1e3:.2f} ms")
+    print(f"  whole frame at {width}x{height} (network {'x'.join(str(v) for v in network_extent(width, height))}): "
+          f"{(time.perf_counter() - t0) / reps * 1e3:.2f} ms")
 
 
 if __name__ == "__main__":

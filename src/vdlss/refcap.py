@@ -15,6 +15,21 @@ WEIGHTS = {
 }
 
 
+def use_project_extent(extent=None) -> None:
+    """The reference picks its network extent by rounding each axis up to a multiple of 64.  This makes it pick
+    this project's instead (vdlss.frame.network_extent unless another rule is given), wherever it picks one."""
+    from mlxdlss.features import NetworkGeometry
+
+    if extent is None:
+        from .frame import network_extent as extent
+
+    def project_aligned(cls, width: int, height: int):
+        wn, hn = extent(width, height)
+        return cls(width, height, wn, hn)
+
+    NetworkGeometry.vendor_aligned = classmethod(project_aligned)
+
+
 def load_test_frame(width: int, height: int) -> np.ndarray:
     image = Image.open(TEST_IMAGE).convert("RGB")
     if image.size != (width, height):
@@ -30,6 +45,7 @@ class ReferenceCapture:
         from mlxdlss import model as M
 
         self.M = M
+        use_project_extent()
         self.pipe = NeuralRenderingPipeline.from_safetensors(WEIGHTS[which], device="cuda", precision=precision)
         self.model = self.pipe.model
         self.topology = self.pipe.topology

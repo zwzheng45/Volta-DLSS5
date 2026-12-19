@@ -32,8 +32,9 @@ class Param:
 GEMM_TUNING_FILE = cuenv.ROOT / "src" / "vdlss" / "gemm_tuning.json"
 
 
-def load_gemm_tuning() -> dict[tuple[int, int, int], tuple[int, int, int]]:
-    """Measured (MA, NB, KSPLIT) per (M, K, N), written by tools/tune_gemm.py."""
+def load_gemm_tuning() -> dict[tuple[int, int, int], tuple[int, ...]]:
+    """Measured kernel and tile shape per (M, K, N), written by tools/tune_gemm.py:
+    (BM, BN, BK, WM, WN, KS) for gemm16, (MA, NB, KSPLIT) for gemm."""
     import json
     if not GEMM_TUNING_FILE.exists():
         return {}
@@ -49,6 +50,7 @@ class Engine:
         self._kernels: dict[tuple, object] = {}
         self._kernel_keys: dict[int, tuple] = {}
         self._buffers: dict[str, object] = {}
+        self._dense: dict[str, torch.Tensor] = {}     # [K][N] weights stored for gemm16: see packed()
         self.recorder = None      # callable(label, kernel key, grid, block, args, shared_mem): see vdlss/export.py
         self.gemm_tuning = dict(load_gemm_tuning() if gemm_tuning is None else gemm_tuning)
         self.gemm_log: list | None = None
@@ -103,8 +105,19 @@ class Engine:
         k, n = tensor.shape
         if k % 32 == 0 and n % 64 == 0:
             self._put(name, tensor.t().contiguous())
+            self._dense[name] = tensor
         else:
             self._put(name, pack.pack_b(tensor))
+
+    def packed(self, name: str) -> str:
+        """Name of the operand-B fragment form of a dense weight, the form gemm reads.  A weight that suits gemm16
+        is stored for gemm16; its fragment form is made the first time the tuning table sends its layer to gemm."""
+        if name not in self._dense:
+            return name
+        key = name + ".p"
+        if key not in self.w:
+            self._put(key, pack.pack_b(self._dense[name]))
+        return key
 
     def _prepare(self) -> None:
         r = self.raw
@@ -179,11 +192,12 @@ class Engine:
     # ---- primitive launches ------------------------------------------------------------------------
     def gemm_config(self, m: int, k: int, n: int) -> tuple:
         """Measured table first (tools/tune_gemm.py), then a rule of thumb.
-        Returns (BM, BN, BK, WM, WN, KS) for gemm16 (when k%32==0 and n%64==0), else (MA, NB, KS) for gemm."""
+        Returns (BM, BN, BK, WM, WN, KS) for gemm16 or (MA, NB, KS) for gemm.  gemm16 needs k%32==0 and n%64==0;
+        the rule of thumb takes it whenever it can, the table may send such a layer to gemm as well."""
         key = (m, k, n)
         if k % 32 == 0 and n % 64 == 0:
             cfg = self.gemm_tuning.get(key)
-            if cfg is not None and len(cfg) == 6:
+            if cfg is not None and len(cfg) in (3, 6):
                 return tuple(cfg)
             if n % 128 == 0:
                 bk = 64 if (k >= 512 and k % 64 == 0) else 32
@@ -246,7 +260,7 @@ class Engine:
         else:
             grid, block, smem = (tiles,), (32 * ks,), ks * ma * nb * 512
         self._launch(f"gemm {name:<10} M{m} K{k} N{n} ma{ma} nb{nb} ks{ks}", fn, grid, block,
-                     (a, self.w[weight], out, r_arr, d_arr, np.int32(m), np.int32(k), np.int32(n), np.int32(tiles_n)), shared_mem=smem)
+                     (a, self.w[self.packed(weight)], out, r_arr, d_arr, np.int32(m), np.int32(k), np.int32(n), np.int32(tiles_n)), shared_mem=smem)
         return out
 
     def pool(self, name: str, x, ho: int, wo: int, *, rnd: bool = True):

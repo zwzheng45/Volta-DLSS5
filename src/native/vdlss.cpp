@@ -90,7 +90,12 @@ struct VdEngine {
     CUdeviceptr shared_ptr[2] = {0, 0};
     unsigned long long shared_bytes[2] = {0, 0};
     CUexternalSemaphore shared_fence = nullptr;
-    bool shared_timing = false;
+    // Device time of shared frames. The caller submits a frame before the GPU has finished the previous one, so
+    // one pair of events would be recorded again before it could be read: every frame in flight has its own pair.
+    enum { kTimingRing = 8 };
+    CUevent timing_start[kTimingRing] = {}, timing_end[kTimingRing] = {};
+    bool timing_pending[kTimingRing] = {};
+    int timing_next = 0;
     bool delta_valid = false;           // the delta buffer holds the result of a full frame of the selected plan
     CUdeviceptr osd_device = 0;         // text bitmap drawn over shared frames
     void* osd_host[2] = {nullptr, nullptr};
@@ -330,7 +335,7 @@ void release_shared(VdEngine* e)
     }
     if (e->shared_fence) cu.cuDestroyExternalSemaphore(e->shared_fence);
     e->shared_fence = nullptr;
-    e->shared_timing = false;
+    for (bool& pending : e->timing_pending) pending = false;
 }
 
 }  // namespace
@@ -391,6 +396,10 @@ int vd_create(const wchar_t* pack_path, int device, int sched, VdEngine** engine
     if (!status) status = check(cu.cuStreamCreate(&e->stream, 0), "cuStreamCreate");
     if (!status) status = check(cu.cuEventCreate(&e->event_start, 0), "cuEventCreate");
     if (!status) status = check(cu.cuEventCreate(&e->event_end, 0), "cuEventCreate");
+    for (int i = 0; i < VdEngine::kTimingRing && !status; i++) {
+        status = check(cu.cuEventCreate(&e->timing_start[i], 0), "cuEventCreate");
+        if (!status) status = check(cu.cuEventCreate(&e->timing_end[i], 0), "cuEventCreate");
+    }
     CUcontext previous;
     cu.cuCtxPopCurrent_v2(&previous);
     if (status) {
@@ -419,6 +428,10 @@ void vd_destroy(VdEngine* e)
             for (CUmodule m : e->modules) cu.cuModuleUnload(m);
             if (e->event_start) cu.cuEventDestroy_v2(e->event_start);
             if (e->event_end) cu.cuEventDestroy_v2(e->event_end);
+            for (CUevent event : e->timing_start)
+                if (event) cu.cuEventDestroy_v2(event);
+            for (CUevent event : e->timing_end)
+                if (event) cu.cuEventDestroy_v2(event);
             if (e->stream) cu.cuStreamDestroy_v2(e->stream);
         }
         cu.cuCtxDestroy_v2(e->ctx);
@@ -657,9 +670,12 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
     if (needed > e->shared_bytes[0] || needed > e->shared_bytes[1]) return fail("the shared buffers are smaller than the frame");
     Scope scope(e);
     if (!scope.ok) return fail("cannot make the CUDA context current");
-    if (e->shared_timing && cu.cuEventQuery(e->event_end) == 0) {      // timing of the previous frame, if it is done
+    for (int i = 0; i < VdEngine::kTimingRing; i++) {                  // frames that have finished since the last call,
+        const int slot = (e->timing_next + i) % VdEngine::kTimingRing;  // oldest first: the newest one is reported
+        if (!e->timing_pending[slot] || cu.cuEventQuery(e->timing_end[slot]) != 0) continue;
         float ms = 0;
-        if (cu.cuEventElapsedTime(&ms, e->event_start, e->event_end) == 0) e->gpu_ms = ms;
+        if (cu.cuEventElapsedTime(&ms, e->timing_start[slot], e->timing_end[slot]) == 0) e->gpu_ms = ms;
+        e->timing_pending[slot] = false;
     }
     // Without a delta of this plan there is nothing to apply again: such a frame passes through.
     const int mode = f->mode == VD_SHARED_FULL ? VD_SHARED_FULL : (f->mode == VD_SHARED_REUSE && e->delta_valid ? VD_SHARED_REUSE : VD_SHARED_BYPASS);
@@ -673,8 +689,13 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
     if (check(cu.cuWaitExternalSemaphoresAsync(&e->shared_fence, &wait, 1, e->stream), "cuWaitExternalSemaphoresAsync")) return -1;
     // From here on the fence must be signalled whatever happens, or the caller's queue would wait for ever.
     int status = 0;
+    int timing = -1;
     if (full) {
-        status = check(cu.cuEventRecord(e->event_start, e->stream), "cuEventRecord");
+        if (!e->timing_pending[e->timing_next]) {       // else more frames are in flight than there are pairs: not timed
+            timing = e->timing_next;
+            e->timing_next = (e->timing_next + 1) % VdEngine::kTimingRing;
+            status = check(cu.cuEventRecord(e->timing_start[timing], e->stream), "cuEventRecord");
+        }
         CUdeviceptr source = e->shared_ptr[0], color = e->buffers[size_t(e->buf_input)];
         int width = f->width, height = f->height, pitch = f->pitch, format = f->format, hp = e->plan->hp, wp = e->plan->wp;
         void* arguments[] = {&source, &color, &width, &height, &pitch, &format, &hp, &wp};
@@ -692,7 +713,10 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
         void* arguments[] = {&source, &delta, &result, &width, &height, &pitch, &format, &hp, &wp, &split, &osd, &osd_w, &osd_h, &osd_x, &osd_y, &flags};
         status = launch_flat(e, e->fn_shared_apply, (unsigned long long)width * (unsigned long long)height, arguments, "cuLaunchKernel shared_apply");
     }
-    if (!status && full) status = check(cu.cuEventRecord(e->event_end, e->stream), "cuEventRecord");
+    if (!status && timing >= 0) {
+        status = check(cu.cuEventRecord(e->timing_end[timing], e->stream), "cuEventRecord");
+        if (!status) e->timing_pending[timing] = true;
+    }
     const std::string failure = status ? g_error : std::string();
     CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
     signal.params.fence.value = f->signal_value;
@@ -711,7 +735,6 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
         e->history_valid = true;
         e->delta_valid = true;
         e->frame_index++;
-        e->shared_timing = true;
     }
     return 0;
 }

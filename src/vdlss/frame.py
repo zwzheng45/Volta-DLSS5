@@ -20,9 +20,45 @@ def aligned_extent(extent: int) -> int:
     return (max(320, extent) + 63) // 64 * 64
 
 
+def network_extent(width: int, height: int) -> tuple[int, int]:
+    """(Wn, Hn) of a frame: each axis rounded up to a multiple of 64 and, as the vendor runtime does, one step
+    wider when both come out as multiples of 256 (1280x720 -> 1344x768, not 1280x768).
+
+    Without that step the 1/64 grid of the global blocks ends exactly where the frame ends and holds no padding
+    token.  Those blocks count on some: a few of their attention heads put most of their weight there, and without
+    them the result drifts away from the one at the vendor's extent (33 dB on a still game frame after 8 frames of
+    history)."""
+    wn, hn = aligned_extent(width), aligned_extent(height)
+    if wn % 256 == 0 and hn % 256 == 0:
+        wn += 64
+    return wn, hn
+
+
+def vendor_extent(width: int, height: int) -> tuple[int, int]:
+    """(Wn, Hn) the vendor runtime gives a frame.  Same as network_extent() except where it steps an axis by 128
+    instead of 64: 1920x1080 -> 1920x1152 (1088 here), 1600x900 -> 1600x1024 (960 here), about 6% more pixels."""
+    def step(valid: int) -> int:
+        reductions, size = 0, valid
+        for level in range(6):
+            half = ((size + 1) // 2 + 3) // 4 * 4
+            if half < size:
+                reductions += 1
+            if level == 0 and half % 8 != 0:
+                reductions += 1
+            size = half
+        return 1 << reductions
+
+    aw, ah = step(width), step(height)
+    wn, hn = max(320, -(-width // aw) * aw), max(320, -(-height // ah) * ah)
+    if wn % (4 * aw) == 0 and hn % (4 * ah) == 0:
+        wn += aw
+    return wn, hn
+
+
 class FramePipeline:
-    def __init__(self, engine: Engine):
+    def __init__(self, engine: Engine, *, extent=network_extent):
         self.eng = engine
+        self.extent = extent
         raw = engine.raw.get(f"block{engine.topo.post}.layer0.blend_scale")
         scale = float(raw.reshape(-1)[0]) if raw is not None else DEFAULT_BLEND_SCALE
         self.blend_scale = float(np.float16(scale))
@@ -38,7 +74,7 @@ class FramePipeline:
         """color: cupy uint32 [Hp][Wp] (BGRA8).  temporal: 'off' (independent frames), 'zero' or 'motion'."""
         eng = self.eng
         hp, wp = (int(v) for v in color.shape)
-        hn, wn = aligned_extent(hp), aligned_extent(wp)
+        wn, hn = self.extent(wp, hp)
         if temporal == "motion" and motion is None:
             raise ValueError("temporal='motion' needs a motion field")
         use_history = temporal != "off" and self.history_valid

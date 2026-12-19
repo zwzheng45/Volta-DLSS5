@@ -1,6 +1,8 @@
 """Export the native runtime's pack file: kernel cubins (sm_70), packed weights and per-resolution launch plans.
 
-    python -m vdlss.export small 1920x1080 1280x720 ... [--tune] [--out build/packs/vdlss_small.pack]
+    python -m vdlss.export small 1920x1080 1280x720 ... [--tune] [--vendor-extent] [--out build/packs/vdlss_small.pack]
+
+--vendor-extent gives every plan the network extent of the vendor runtime (see vdlss/frame.py).
 
 File layout:  "VDLSSPK1" | u64 manifest bytes | manifest (text, one record per line) | padding | blobs
 Manifest records (offsets are relative to the blob area, sizes in bytes):
@@ -25,10 +27,14 @@ from pathlib import Path
 
 import numpy as np
 
+if not __package__:     # run as a file (python src/vdlss/export.py ...) instead of python -m vdlss.export
+    sys.path[0] = str(Path(__file__).resolve().parents[1])
+    __package__ = "vdlss"
+
 from . import build, cuenv, tune
 from .cuenv import cp
 from .engine import Engine, Param
-from .frame import OUT_BGRA8, OUT_DELTA10, FramePipeline, aligned_extent
+from .frame import OUT_BGRA8, OUT_DELTA10, FramePipeline, network_extent, vendor_extent
 from .refcap import WEIGHTS
 
 MAGIC = b"VDLSSPK1"
@@ -106,7 +112,7 @@ def record_plan(pipe: FramePipeline, hp: int, wp: int) -> tuple[dict[str, list],
     return rec.sections, buffers
 
 
-def export(which: str, sizes: list[tuple[int, int]], out_path: Path, *, do_tune: bool = False) -> None:
+def export(which: str, sizes: list[tuple[int, int]], out_path: Path, *, do_tune: bool = False, extent=network_extent) -> None:
     from mlxdlss import topology as T
     from safetensors import safe_open
 
@@ -114,11 +120,11 @@ def export(which: str, sizes: list[tuple[int, int]], out_path: Path, *, do_tune:
         weights = {name: f.get_tensor(name) for name in f.keys()}
     topo = T.infer_logical({k: tuple(v.shape) for k, v in weights.items()})
     eng = Engine(weights, topo)
-    pipe = FramePipeline(eng)
+    pipe = FramePipeline(eng, extent=extent)
 
     plans = []
     for wp, hp in sizes:
-        hn, wn = aligned_extent(hp), aligned_extent(wp)
+        wn, hn = extent(wp, hp)
         if do_tune:
             print(f"tuning dense layers for the network extent {wn}x{hn}")
             tune.tune(eng, hn, wn, verbose=False, only_missing=True)
@@ -218,6 +224,7 @@ def main() -> None:
     argv = sys.argv[1:]
     out = None
     do_tune = False
+    extent = network_extent
     positional = []
     i = 0
     while i < len(argv):
@@ -227,12 +234,15 @@ def main() -> None:
         elif argv[i] == "--tune":
             do_tune = True
             i += 1
+        elif argv[i] == "--vendor-extent":
+            extent = vendor_extent
+            i += 1
         else:
             positional.append(argv[i])
             i += 1
     which = positional[0] if positional else "small"
     sizes = [tuple(int(v) for v in a.split("x")) for a in positional[1:]] or [(1920, 1080)]
-    export(which, sizes, out or cuenv.ROOT / "build" / "packs" / f"vdlss_{which}.pack", do_tune=do_tune)
+    export(which, sizes, out or cuenv.ROOT / "build" / "packs" / f"vdlss_{which}.pack", do_tune=do_tune, extent=extent)
 
 
 if __name__ == "__main__":

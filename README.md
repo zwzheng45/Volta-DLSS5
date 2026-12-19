@@ -36,7 +36,7 @@ flowchart LR
     subgraph Offline["离线构建阶段 (Python + CUDA 12.4 ptxas)"]
         W["官方权重<br/>safetensors"] --> P["Volta Fragment 打包<br/>+ GEMM 自动调优"]
         K["sm_70 CUDA 内核<br/>src/kernels/*.cu"] --> P
-        P --> PACK["单文件模型包<br/>vdlss_small.pack (218 MiB)"]
+        P --> PACK["单文件模型包<br/>vdlss_small.pack (252 MiB)"]
     end
 
     subgraph Runtime["游戏运行时 (主方案: 零拷贝进程内 D3D12 Hook)"]
@@ -59,7 +59,8 @@ flowchart LR
 
 - **双 WMMA GEMM 路径**：
   - [`gemm16.cu`](src/kernels/gemm16.cu)：基于 `wmma m16n16k16` 的 CTA 共享内存分块 GEMM，带寄存器预取、无 Bank 冲突的 `16x24` `union` 写回缓冲、融合逐通道残差（`R * Dvec`）、门控激活、4-bit 舍入及 Split-K 归约（`gemm16_reduce`）。
-  - [`gemm.cu`](src/kernels/gemm.cu)：基于 `wmma m32n8k16` 与离线预排布 Operand-B Fragment（[`pack.py`](src/vdlss/pack.py)）的窄矩阵专用内核，按形状与分辨率由 [`tune.py`](src/vdlss/tune.py) 自动择优并固化到 [`gemm_tuning.json`](src/vdlss/gemm_tuning.json)。
+  - [`gemm.cu`](src/kernels/gemm.cu)：基于 `wmma m32n8k16` 与离线预排布 Operand-B Fragment（[`pack.py`](src/vdlss/pack.py)）的寄存器分块内核，负责 `gemm16` 跑不了的窄矩阵，在深层 token 数较少的层上也常比 `gemm16` 快。
+  - 每种全连接层形状用哪个内核、哪种分块，由 [`tune.py`](src/vdlss/tune.py) 实测决定并固化到 [`gemm_tuning.json`](src/vdlss/gemm_tuning.json)。候选方案放进 CUDA Graph 里、用设备侧事件计时，与运行时执行计划的方式一致。
 - **融合注意力与 FFN**：
   - [`win32.cu`](src/kernels/win32.cu)：32-token 局部窗口自注意力与流式 FFN 融合，单次 `__syncthreads()` 复用 8 KB 共享内存，寄存器压至 95–96 个（0 溢出）。
   - [`ffn.cu`](src/kernels/ffn.cu)：多 Warp 协作共享内存加载与 32 通道分块流式计算（`branch_expand` / `split_group`），消除大分组下的局部内存溢出。
@@ -238,6 +239,12 @@ init_delay_ms=500
 # 导出单文件 Volta 模型包 -> build/packs/vdlss_small.pack
 .\tools\venv\Scripts\python.exe .\src\vdlss\export.py small 1920x1080 1600x900 1280x720 960x540 640x360
 ```
+
+命令里的尺寸是帧尺寸，可以写任意尺寸；网络实际运行的尺寸由 [`frame.py`](src/vdlss/frame.py) 的 `network_extent` 决定：
+
+- 每个方向向上取整到 64 的倍数；两个方向都恰好是 256 的倍数时，宽度再加 64。后一步是官方运行时的做法，`1280x720` 因此运行在 `1344x768` 而不是 `1280x768`。少了它，全局注意力的 1/64 网格里没有任何填充 token，而网络有几个注意力头的权重主要落在填充 token 上：同一张静止的游戏画面累积 8 帧历史后，`1280x768` 与 `1344x768` 的结果只剩约 33 dB。
+- `1920x1080` 与 `1600x900` 在官方运行时里按 128 对齐（`1920x1152`、`1600x1024`），本项目默认仍用 `1920x1088`、`1600x960`。导出时加 `--vendor-extent` 可改成与官方完全一致，网络面积增加约 6%（V100 上 `1920x1080` 由 15.9 ms 变为 16.5 ms，`1600x900` 由 12.3 ms 变为 12.7 ms）。两种尺寸的结果差别很小：同一张静止的游戏画面累积 8 帧历史后，`1920x1080` 为 44 dB、`1600x900` 为 42 dB，整体亮度分别相差约 0.7/255 与 1.5/255。
+- 本身就是 64 倍数的尺寸不需要镜像补齐，同样的耗时能处理更多真实像素，可以按需加进导出命令：`1600x896`（11.8 ms）、`1280x704`（7.8 ms）、`1152x640`（6.9 ms）、`1024x576`（5.9 ms）；默认五档依次为 15.9 / 12.3 / 8.5 / 5.7 / 3.7 ms（设备耗时中位数，含上传与回读）。其中只有 `1024x576` 是严格的 16:9，其余三个偏差 0.5%–2.3%，画面会被轻微拉伸后送入网络。这些尺寸的调优结果已在 [`gemm_tuning.json`](src/vdlss/gemm_tuning.json) 中。
 
 ### 3. 精度与端到端回归测试
 
