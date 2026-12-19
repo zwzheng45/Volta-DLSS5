@@ -1,0 +1,25 @@
+# Build outputs, compiled binaries, exported packs, PTX cache, and test dumps
+/build/
+
+# Downloaded archives, proprietary models/weights, local toolchains, and third-party repos
+/downloads/
+/models/
+/third_party/
+/tools/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Logs and temporary files
+*.log
+*.tmp
+*~
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

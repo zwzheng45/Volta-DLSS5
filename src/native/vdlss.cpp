@@ -1,0 +1,771 @@
+// Volta DLSS-NR runtime: pack loader and plan executor on the CUDA driver API.
+#include "vdlss.h"
+
+#include "cuda_api.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_error;
+CudaApi cu;
+
+int fail(const std::string& message)
+{
+    g_error = message;
+    return -1;
+}
+
+int check(CUresult result, const char* what)
+{
+    if (result == 0) return 0;
+    const char* name = nullptr;
+    if (cu.cuGetErrorName) cu.cuGetErrorName(result, &name);
+    return fail(std::string(what) + ": " + (name ? name : "CUDA error") + " (" + std::to_string(result) + ")");
+}
+
+struct Arg {
+    char kind = 0;          // w weight, b buffer, i/l/f constants, P integer parameter, Q float parameter
+    int index = 0;
+    uint64_t value = 0;
+};
+
+struct Launch {
+    int module = 0;
+    std::string function;
+    CUfunction fn = nullptr;
+    unsigned grid[3] = {1, 1, 1}, block[3] = {1, 1, 1}, shared = 0;
+    std::vector<Arg> args;
+};
+
+struct BufferDesc {
+    size_t bytes = 0;
+    std::string name;
+};
+
+struct Plan {
+    int hp = 0, wp = 0, hn = 0, wn = 0;
+    std::vector<BufferDesc> buffers;
+    std::map<std::string, std::vector<Launch>> sections;
+};
+
+struct Param {
+    std::string name;
+    bool is_int = false;
+    float value = 0;
+};
+
+double seconds_since(const LARGE_INTEGER& start)
+{
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return double(now.QuadPart - start.QuadPart) / double(frequency.QuadPart);
+}
+
+}  // namespace
+
+struct VdEngine {
+    CUcontext ctx = nullptr;
+    CUstream stream = nullptr;
+    CUevent event_start = nullptr, event_end = nullptr;
+    double gpu_ms = 0;
+    std::string device_name;
+    char luid[8] = {};
+    std::vector<CUmodule> modules;
+    std::vector<std::string> module_names;
+    // in-process path: buffers and a fence shared with a D3D12 device on the same GPU
+    CUfunction fn_shared_down = nullptr, fn_shared_apply = nullptr;
+    CUexternalMemory shared_memory[2] = {nullptr, nullptr};
+    CUdeviceptr shared_ptr[2] = {0, 0};
+    unsigned long long shared_bytes[2] = {0, 0};
+    CUexternalSemaphore shared_fence = nullptr;
+    bool shared_timing = false;
+    bool delta_valid = false;           // the delta buffer holds the result of a full frame of the selected plan
+    CUdeviceptr osd_device = 0;         // text bitmap drawn over shared frames
+    void* osd_host[2] = {nullptr, nullptr};
+    int osd_slot = 0, osd_w = 0, osd_h = 0;
+    std::vector<CUdeviceptr> weights;
+    std::vector<Plan> plans;
+    std::vector<Param> params;
+    Plan* plan = nullptr;
+    CUgraphExec net_graph = nullptr;
+    std::vector<CUdeviceptr> buffers;
+    int buf_input = -1, buf_output = -1, buf_motion = -1;
+    // Two page-locked input and output buffers: the caller may fill the next input and still read the
+    // previous output while a frame is running.
+    void* host_inputs[2] = {nullptr, nullptr};
+    void* host_outputs[2] = {nullptr, nullptr};
+    int input_slot = 0;       // filled by the caller for the next submit
+    int flight_slot = 0;      // output buffer of the frame that is running
+    int ready_slot = 0;       // output buffer of the last finished frame
+    void* host_motion = nullptr;
+    bool history_valid = false;
+    bool fixed_noise = false;
+    int frame_index = 0;
+    bool pending = false;
+    LARGE_INTEGER started{};
+    double last_ms = 0;
+
+    int param_index(const std::string& name, bool is_int)
+    {
+        for (size_t i = 0; i < params.size(); i++)
+            if (params[i].name == name) return int(i);
+        params.push_back({name, is_int, 0.0f});
+        return int(params.size() - 1);
+    }
+};
+
+namespace {
+
+struct Scope {
+    bool ok;
+    explicit Scope(VdEngine* e) { ok = cu.cuCtxPushCurrent_v2(e->ctx) == 0; }
+    ~Scope()
+    {
+        if (ok) {
+            CUcontext previous;
+            cu.cuCtxPopCurrent_v2(&previous);
+        }
+    }
+};
+
+void release_plan(VdEngine* e)
+{
+    if (e->net_graph) {
+        cu.cuGraphExecDestroy(e->net_graph);
+        e->net_graph = nullptr;
+    }
+    for (CUdeviceptr p : e->buffers)
+        if (p) cu.cuMemFree_v2(p);
+    e->buffers.clear();
+    for (int i = 0; i < 2; i++) {
+        if (e->host_inputs[i]) cu.cuMemFreeHost(e->host_inputs[i]);
+        if (e->host_outputs[i]) cu.cuMemFreeHost(e->host_outputs[i]);
+        e->host_inputs[i] = e->host_outputs[i] = nullptr;
+    }
+    if (e->host_motion) cu.cuMemFreeHost(e->host_motion);
+    e->host_motion = nullptr;
+    e->input_slot = e->flight_slot = e->ready_slot = 0;
+    e->plan = nullptr;
+    e->buf_input = e->buf_output = e->buf_motion = -1;
+    e->history_valid = false;
+    e->delta_valid = false;
+    e->frame_index = 0;
+    e->pending = false;
+}
+
+int parse_pack(VdEngine* e, const std::vector<char>& file)
+{
+    if (file.size() < 16 || std::memcmp(file.data(), "VDLSSPK1", 8) != 0) return fail("not a VDLSS pack file");
+    uint64_t manifest_bytes = 0;
+    std::memcpy(&manifest_bytes, file.data() + 8, 8);
+    if (16 + manifest_bytes > file.size()) return fail("truncated pack file");
+    const size_t base = (16 + size_t(manifest_bytes) + 15) / 16 * 16;
+    std::istringstream manifest(std::string(file.data() + 16, size_t(manifest_bytes)));
+    std::string line;
+    Plan* plan = nullptr;
+    std::vector<Launch>* section = nullptr;
+    while (std::getline(manifest, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream in(line);
+        std::string record;
+        in >> record;
+        if (record == "model") {
+            continue;
+        } else if (record == "param") {
+            std::string name, kind;
+            float value = 0;
+            in >> name >> kind >> value;
+            const int index = e->param_index(name, kind == "i");
+            e->params[index].is_int = kind == "i";
+            e->params[index].value = value;
+        } else if (record == "module" || record == "weight") {
+            size_t index = 0, offset = 0, size = 0;
+            std::string name;
+            in >> index >> offset >> size >> name;
+            if (base + offset + size > file.size()) return fail("pack blob out of range");
+            const char* data = file.data() + base + offset;
+            if (record == "module") {
+                if (index != e->modules.size()) return fail("module records out of order");
+                CUmodule module = nullptr;
+                if (check(cu.cuModuleLoadData(&module, data), "cuModuleLoadData")) return -1;
+                e->modules.push_back(module);
+                e->module_names.push_back(name);
+                if (name == "shared") {
+                    if (check(cu.cuModuleGetFunction(&e->fn_shared_down, module, "shared_down"), "cuModuleGetFunction shared_down")) return -1;
+                    if (check(cu.cuModuleGetFunction(&e->fn_shared_apply, module, "shared_apply"), "cuModuleGetFunction shared_apply")) return -1;
+                }
+            } else {
+                if (index != e->weights.size()) return fail("weight records out of order");
+                CUdeviceptr ptr = 0;
+                if (check(cu.cuMemAlloc_v2(&ptr, size ? size : 16), "cuMemAlloc (weights)")) return -1;
+                e->weights.push_back(ptr);
+                if (size && check(cu.cuMemcpyHtoD_v2(ptr, data, size), "cuMemcpyHtoD (weights)")) return -1;
+            }
+        } else if (record == "plan") {
+            e->plans.emplace_back();
+            plan = &e->plans.back();
+            in >> plan->hp >> plan->wp >> plan->hn >> plan->wn;
+            section = nullptr;
+        } else if (record == "buffer") {
+            if (!plan) return fail("buffer record outside a plan");
+            size_t index = 0;
+            BufferDesc desc;
+            in >> index >> desc.bytes >> desc.name;
+            if (index != plan->buffers.size()) return fail("buffer records out of order");
+            plan->buffers.push_back(desc);
+        } else if (record == "section") {
+            if (!plan) return fail("section record outside a plan");
+            std::string name;
+            in >> name;
+            section = &plan->sections[name];
+        } else if (record == "launch") {
+            if (!section) return fail("launch record outside a section");
+            Launch launch;
+            size_t count = 0;
+            in >> launch.module >> launch.function >> launch.grid[0] >> launch.grid[1] >> launch.grid[2] >> launch.block[0] >>
+                launch.block[1] >> launch.block[2] >> launch.shared >> count;
+            if (launch.module < 0 || size_t(launch.module) >= e->modules.size() || count > 32) return fail("bad launch record");
+            for (size_t i = 0; i < count; i++) {
+                std::string token;
+                in >> token;
+                if (token.size() < 2) return fail("bad launch argument");
+                Arg arg;
+                const std::string rest = token.substr(1);
+                switch (token[0]) {
+                case 'w': arg.kind = 'w'; arg.index = std::stoi(rest); break;
+                case 'b': arg.kind = 'b'; arg.index = std::stoi(rest); break;
+                case 'i': { arg.kind = 'i'; const int32_t v = int32_t(std::stoll(rest)); std::memcpy(&arg.value, &v, 4); break; }
+                case 'l': { arg.kind = 'l'; const int64_t v = std::stoll(rest); std::memcpy(&arg.value, &v, 8); break; }
+                case 'f': { arg.kind = 'f'; const uint32_t v = uint32_t(std::stoul(rest, nullptr, 16)); std::memcpy(&arg.value, &v, 4); break; }
+                case 'p': {
+                    if (rest.size() < 3 || rest[1] != ':') return fail("bad parameter argument");
+                    const bool is_int = rest[0] == 'i';
+                    arg.kind = is_int ? 'P' : 'Q';
+                    arg.index = e->param_index(rest.substr(2), is_int);
+                    break;
+                }
+                default: return fail("unknown launch argument kind");
+                }
+                launch.args.push_back(arg);
+            }
+            if (!in) return fail("truncated launch record");
+            section->push_back(std::move(launch));
+        } else if (record == "endplan") {
+            plan = nullptr;
+            section = nullptr;
+        } else {
+            return fail("unknown pack record: " + record);
+        }
+    }
+    return 0;
+}
+
+int run_section(VdEngine* e, const std::string& name)
+{
+    auto it = e->plan->sections.find(name);
+    if (it == e->plan->sections.end()) return fail("the plan has no section " + name);
+    for (Launch& launch : it->second) {
+        uint64_t slots[32];
+        void* pointers[32];
+        for (size_t i = 0; i < launch.args.size(); i++) {
+            const Arg& arg = launch.args[i];
+            slots[i] = 0;
+            switch (arg.kind) {
+            case 'w': slots[i] = e->weights[size_t(arg.index)]; break;
+            case 'b': slots[i] = e->buffers[size_t(arg.index)]; break;
+            case 'P': { const int32_t v = int32_t(e->params[size_t(arg.index)].value); std::memcpy(&slots[i], &v, 4); break; }
+            case 'Q': { const float v = e->params[size_t(arg.index)].value; std::memcpy(&slots[i], &v, 4); break; }
+            default: slots[i] = arg.value; break;
+            }
+            pointers[i] = &slots[i];
+        }
+        if (check(cu.cuLaunchKernel(launch.fn, launch.grid[0], launch.grid[1], launch.grid[2], launch.block[0], launch.block[1],
+                                    launch.block[2], launch.shared, e->stream, pointers, nullptr),
+                  ("cuLaunchKernel " + launch.function).c_str()))
+            return -1;
+    }
+    return 0;
+}
+
+// Shared by the two ways of feeding a frame: decides how the history is used and stamps the frame index.
+void begin_frame(VdEngine* e, int temporal, int reset, int* prep, bool* use_history)
+{
+    if (reset) {
+        e->history_valid = false;
+        e->frame_index = 0;
+    }
+    *use_history = temporal != VD_TEMPORAL_OFF && e->history_valid;
+    *prep = !*use_history ? 0 : (temporal == VD_TEMPORAL_MOTION ? 2 : 1);
+    for (Param& p : e->params)
+        if (p.name == "frame_index") p.value = e->fixed_noise ? 0.0f : float(e->frame_index);
+}
+
+// One thread per element, 256 threads per block.
+int launch_flat(VdEngine* e, CUfunction fn, unsigned long long elements, void** arguments, const char* what)
+{
+    const unsigned blocks = unsigned((elements + 255) / 256);
+    return check(cu.cuLaunchKernel(fn, blocks, 1, 1, 256, 1, 1, 0, e->stream, arguments, nullptr), what);
+}
+
+void release_shared(VdEngine* e)
+{
+    for (int i = 0; i < 2; i++) {
+        if (e->shared_ptr[i]) cu.cuMemFree_v2(e->shared_ptr[i]);
+        if (e->shared_memory[i]) cu.cuDestroyExternalMemory(e->shared_memory[i]);
+        e->shared_ptr[i] = 0;
+        e->shared_memory[i] = nullptr;
+        e->shared_bytes[i] = 0;
+    }
+    if (e->shared_fence) cu.cuDestroyExternalSemaphore(e->shared_fence);
+    e->shared_fence = nullptr;
+    e->shared_timing = false;
+}
+
+}  // namespace
+
+extern "C" {
+
+const char* vd_last_error(void) { return g_error.c_str(); }
+
+int vd_create(const wchar_t* pack_path, int device, int sched, VdEngine** engine)
+{
+    *engine = nullptr;
+    std::string error;
+    if (!cuda_load(cu, error)) return fail(error);
+    if (check(cu.cuInit(0), "cuInit")) return -1;
+    int count = 0;
+    if (check(cu.cuDeviceGetCount(&count), "cuDeviceGetCount")) return -1;
+    if (count <= 0) return fail("no CUDA device");
+    CUdevice dev = 0;
+    if (device < 0) {
+        device = 0;
+        for (int i = 0; i < count; i++) {
+            CUdevice candidate = 0;
+            int major = 0, minor = 0;
+            if (cu.cuDeviceGet(&candidate, i) == 0 &&
+                cu.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, candidate) == 0 &&
+                cu.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, candidate) == 0 && major == 7 && minor == 0) {
+                device = i;
+                break;
+            }
+        }
+    }
+    if (device >= count) return fail("CUDA device ordinal out of range");
+    if (check(cu.cuDeviceGet(&dev, device), "cuDeviceGet")) return -1;
+
+    std::vector<char> file;
+    {
+        std::ifstream in(std::filesystem::path(pack_path), std::ios::binary | std::ios::ate);
+        if (!in) return fail("cannot open the pack file");
+        const std::streamoff size = in.tellg();
+        file.resize(size_t(size));
+        in.seekg(0);
+        in.read(file.data(), size);
+        if (!in) return fail("cannot read the pack file");
+    }
+
+    auto* e = new VdEngine();
+    char name[128] = {};
+    cu.cuDeviceGetName(name, int(sizeof(name)) - 1, dev);
+    e->device_name = name;
+    unsigned node_mask = 0;
+    cu.cuDeviceGetLuid(e->luid, &node_mask, dev);
+    const unsigned flags = sched == VD_SCHED_SPIN ? CU_CTX_SCHED_SPIN : sched == VD_SCHED_YIELD ? CU_CTX_SCHED_YIELD : CU_CTX_SCHED_BLOCKING_SYNC;
+    if (check(cu.cuCtxCreate_v2(&e->ctx, flags, dev), "cuCtxCreate")) {
+        delete e;
+        return -1;
+    }
+    int status = parse_pack(e, file);
+    if (!status) status = check(cu.cuStreamCreate(&e->stream, 0), "cuStreamCreate");
+    if (!status) status = check(cu.cuEventCreate(&e->event_start, 0), "cuEventCreate");
+    if (!status) status = check(cu.cuEventCreate(&e->event_end, 0), "cuEventCreate");
+    CUcontext previous;
+    cu.cuCtxPopCurrent_v2(&previous);
+    if (status) {
+        const std::string message = g_error;
+        vd_destroy(e);
+        g_error = message;
+        return -1;
+    }
+    *engine = e;
+    return 0;
+}
+
+void vd_destroy(VdEngine* e)
+{
+    if (!e) return;
+    if (e->ctx) {
+        {
+            Scope scope(e);
+            if (e->stream) cu.cuStreamSynchronize(e->stream);
+            release_shared(e);
+            release_plan(e);
+            if (e->osd_device) cu.cuMemFree_v2(e->osd_device);
+            for (void* p : e->osd_host)
+                if (p) cu.cuMemFreeHost(p);
+            for (CUdeviceptr p : e->weights) cu.cuMemFree_v2(p);
+            for (CUmodule m : e->modules) cu.cuModuleUnload(m);
+            if (e->event_start) cu.cuEventDestroy_v2(e->event_start);
+            if (e->event_end) cu.cuEventDestroy_v2(e->event_end);
+            if (e->stream) cu.cuStreamDestroy_v2(e->stream);
+        }
+        cu.cuCtxDestroy_v2(e->ctx);
+    }
+    delete e;
+}
+
+const char* vd_device_name(VdEngine* e) { return e->device_name.c_str(); }
+
+int vd_device_luid(VdEngine* e, void* luid8)
+{
+    std::memcpy(luid8, e->luid, 8);
+    return 0;
+}
+
+int vd_plan_count(VdEngine* e) { return int(e->plans.size()); }
+
+int vd_plan_size(VdEngine* e, int index, int* width, int* height)
+{
+    if (index < 0 || size_t(index) >= e->plans.size()) return fail("plan index out of range");
+    *width = e->plans[size_t(index)].wp;
+    *height = e->plans[size_t(index)].hp;
+    return 0;
+}
+
+int vd_select(VdEngine* e, int width, int height)
+{
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    Plan* found = nullptr;
+    for (Plan& plan : e->plans)
+        if (plan.wp == width && plan.hp == height) found = &plan;
+    if (!found) return fail("the pack has no plan for " + std::to_string(width) + "x" + std::to_string(height));
+    if (e->stream) cu.cuStreamSynchronize(e->stream);
+    release_plan(e);
+    e->plan = found;
+    e->buffers.assign(found->buffers.size(), 0);
+    for (size_t i = 0; i < found->buffers.size(); i++) {
+        const BufferDesc& desc = found->buffers[i];
+        if (check(cu.cuMemAlloc_v2(&e->buffers[i], desc.bytes ? desc.bytes : 16), "cuMemAlloc (buffers)")) return -1;
+        if (check(cu.cuMemsetD8_v2(e->buffers[i], 0, desc.bytes), "cuMemsetD8")) return -1;
+        if (desc.name == "input") e->buf_input = int(i);
+        if (desc.name == "output") e->buf_output = int(i);
+        if (desc.name == "motion") e->buf_motion = int(i);
+    }
+    if (e->buf_input < 0 || e->buf_output < 0) return fail("the plan lacks its input or output buffer");
+    std::map<std::pair<int, std::string>, CUfunction> functions;
+    for (auto& [name, launches] : found->sections) {
+        for (Launch& launch : launches) {
+            auto key = std::make_pair(launch.module, launch.function);
+            auto it = functions.find(key);
+            if (it == functions.end()) {
+                CUfunction fn = nullptr;
+                if (check(cu.cuModuleGetFunction(&fn, e->modules[size_t(launch.module)], launch.function.c_str()), "cuModuleGetFunction")) return -1;
+                it = functions.emplace(key, fn).first;
+            }
+            launch.fn = it->second;
+            for (const Arg& arg : launch.args) {
+                if (arg.kind == 'w' && size_t(arg.index) >= e->weights.size()) return fail("launch refers to a missing weight");
+                if (arg.kind == 'b' && size_t(arg.index) >= e->buffers.size()) return fail("launch refers to a missing buffer");
+            }
+        }
+    }
+    const size_t pixels = size_t(width) * size_t(height);
+    for (int i = 0; i < 2; i++) {
+        if (check(cu.cuMemAllocHost_v2(&e->host_inputs[i], pixels * 4), "cuMemAllocHost")) return -1;
+        if (check(cu.cuMemAllocHost_v2(&e->host_outputs[i], pixels * 4), "cuMemAllocHost")) return -1;
+        std::memset(e->host_inputs[i], 0, pixels * 4);
+        std::memset(e->host_outputs[i], 0, pixels * 4);
+    }
+    if (e->buf_motion >= 0 && check(cu.cuMemAllocHost_v2(&e->host_motion, pixels * 8), "cuMemAllocHost")) return -1;
+    if (e->host_motion) std::memset(e->host_motion, 0, pixels * 8);
+
+    // Capture the static "net" section (160+ kernels, zero per-frame params) into a CUDA Graph to eliminate WDDM launch overhead.
+    auto net_it = found->sections.find("net");
+    if (net_it != found->sections.end() && !net_it->second.empty()) {
+        bool has_dynamic_param = false;
+        for (const Launch& l : net_it->second) {
+            for (const Arg& a : l.args) {
+                if (a.kind == 'P' || a.kind == 'Q') { has_dynamic_param = true; break; }
+            }
+            if (has_dynamic_param) break;
+        }
+        if (!has_dynamic_param && cu.cuStreamBeginCapture_v2(e->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == 0) {
+            const int rc = run_section(e, "net");
+            CUgraph graph = nullptr;
+            if (cu.cuStreamEndCapture(e->stream, &graph) == 0 && graph) {
+                if (rc == 0) {
+                    CUgraphExec exec = nullptr;
+                    if (cu.cuGraphInstantiateWithFlags(&exec, graph, 0) == 0 && exec) {
+                        cu.cuGraphUpload(exec, e->stream);
+                        cu.cuStreamSynchronize(e->stream);
+                        e->net_graph = exec;
+                    }
+                }
+                cu.cuGraphDestroy(graph);
+            }
+        }
+    }
+    return 0;
+}
+
+int vd_set_param(VdEngine* e, const char* name, float value)
+{
+    const std::string key = name;
+    if (key == "fixed_noise") {
+        e->fixed_noise = value != 0.0f;
+        return 0;
+    }
+    for (Param& p : e->params) {
+        if (p.name == key) {
+            p.value = value;
+            return 0;
+        }
+    }
+    return fail("unknown parameter " + key);
+}
+
+void* vd_input(VdEngine* e) { return e->host_inputs[e->input_slot]; }
+void* vd_output(VdEngine* e) { return e->host_outputs[e->ready_slot]; }
+void* vd_motion(VdEngine* e) { return e->host_motion; }
+
+int vd_submit(VdEngine* e, int temporal, int out_mode, int reset)
+{
+    if (!e->plan) return fail("no plan selected");
+    if (e->pending) return fail("the previous frame was not finished");
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    int prep = 0;
+    bool use_history = false;
+    begin_frame(e, temporal, reset, &prep, &use_history);
+    if (prep == 2 && e->buf_motion < 0) return fail("the plan has no motion input");
+    const size_t pixels = size_t(e->plan->wp) * size_t(e->plan->hp);
+    QueryPerformanceCounter(&e->started);
+    if (check(cu.cuEventRecord(e->event_start, e->stream), "cuEventRecord")) return -1;
+    if (check(cu.cuMemcpyHtoDAsync_v2(e->buffers[size_t(e->buf_input)], e->host_inputs[e->input_slot], pixels * 4, e->stream), "upload")) return -1;
+    if (prep == 2 && check(cu.cuMemcpyHtoDAsync_v2(e->buffers[size_t(e->buf_motion)], e->host_motion, pixels * 8, e->stream), "upload motion"))
+        return -1;
+    if (run_section(e, "prep" + std::to_string(prep))) return -1;
+    if (e->net_graph ? check(cu.cuGraphLaunch(e->net_graph, e->stream), "cuGraphLaunch net") : run_section(e, "net")) return -1;
+    if (run_section(e, std::string("compose") + (use_history ? "1" : "0") + std::to_string(out_mode))) return -1;
+    e->flight_slot = e->ready_slot ^ 1;
+    if (check(cu.cuMemcpyDtoHAsync_v2(e->host_outputs[e->flight_slot], e->buffers[size_t(e->buf_output)], pixels * 4, e->stream), "download"))
+        return -1;
+    if (check(cu.cuEventRecord(e->event_end, e->stream), "cuEventRecord")) return -1;
+    cu.cuStreamQuery(e->stream);        // WDDM batches launches: this hands the whole frame to the GPU now
+    e->input_slot ^= 1;
+    e->pending = true;
+    e->history_valid = true;
+    e->frame_index++;
+    return 0;
+}
+
+int vd_finish(VdEngine* e)
+{
+    if (!e->pending) return 0;
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    const int status = check(cu.cuStreamSynchronize(e->stream), "cuStreamSynchronize");
+    e->pending = false;
+    e->ready_slot = e->flight_slot;
+    e->last_ms = seconds_since(e->started) * 1e3;
+    float gpu_ms = 0;
+    if (!status && cu.cuEventElapsedTime(&gpu_ms, e->event_start, e->event_end) == 0) e->gpu_ms = gpu_ms;
+    return status;
+}
+
+int vd_poll(VdEngine* e)
+{
+    if (!e->pending) return 1;
+    Scope scope(e);
+    return cu.cuStreamQuery(e->stream) == 0 ? 1 : 0;
+}
+
+int vd_process(VdEngine* e, int temporal, int out_mode, int reset)
+{
+    if (vd_submit(e, temporal, out_mode, reset)) return -1;
+    return vd_finish(e);
+}
+
+double vd_last_ms(VdEngine* e) { return e->last_ms; }
+double vd_gpu_ms(VdEngine* e) { return e->gpu_ms; }
+
+int vd_shared_import_buffer(VdEngine* e, int slot, void* handle, unsigned long long allocation_bytes, unsigned long long bytes)
+{
+    if (slot < 0 || slot > 1) return fail("shared buffer slot out of range");
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    cu.cuStreamSynchronize(e->stream);
+    if (e->shared_ptr[slot]) cu.cuMemFree_v2(e->shared_ptr[slot]);
+    if (e->shared_memory[slot]) cu.cuDestroyExternalMemory(e->shared_memory[slot]);
+    e->shared_ptr[slot] = 0;
+    e->shared_memory[slot] = nullptr;
+    e->shared_bytes[slot] = 0;
+    CUDA_EXTERNAL_MEMORY_HANDLE_DESC desc{};
+    desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
+    desc.handle.win32.handle = handle;
+    desc.size = allocation_bytes;
+    desc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+    if (check(cu.cuImportExternalMemory(&e->shared_memory[slot], &desc), "cuImportExternalMemory")) return -1;
+    CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer{};
+    buffer.size = bytes;
+    if (check(cu.cuExternalMemoryGetMappedBuffer(&e->shared_ptr[slot], e->shared_memory[slot], &buffer), "cuExternalMemoryGetMappedBuffer")) return -1;
+    e->shared_bytes[slot] = bytes;
+    return 0;
+}
+
+int vd_shared_import_fence(VdEngine* e, void* handle)
+{
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    cu.cuStreamSynchronize(e->stream);
+    if (e->shared_fence) cu.cuDestroyExternalSemaphore(e->shared_fence);
+    e->shared_fence = nullptr;
+    CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC desc{};
+    desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
+    desc.handle.win32.handle = handle;
+    return check(cu.cuImportExternalSemaphore(&e->shared_fence, &desc), "cuImportExternalSemaphore");
+}
+
+void vd_shared_release(VdEngine* e)
+{
+    Scope scope(e);
+    if (!scope.ok) return;
+    cu.cuStreamSynchronize(e->stream);
+    release_shared(e);
+}
+
+int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
+{
+    if (!e->plan) return fail("no plan selected");
+    if (!e->fn_shared_down || !e->fn_shared_apply) return fail("the pack has no kernels for shared buffers (re-export it)");
+    if (!e->shared_ptr[0] || !e->shared_ptr[1] || !e->shared_fence) return fail("shared buffers or fence not imported");
+    if (f->width <= 0 || f->height <= 0 || f->pitch < f->width * 4 || f->format < 0 || f->format > 2) return fail("bad shared frame description");
+    const unsigned long long needed = (unsigned long long)f->pitch * (unsigned long long)(f->height - 1) + (unsigned long long)f->width * 4;
+    if (needed > e->shared_bytes[0] || needed > e->shared_bytes[1]) return fail("the shared buffers are smaller than the frame");
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    if (e->shared_timing && cu.cuEventQuery(e->event_end) == 0) {      // timing of the previous frame, if it is done
+        float ms = 0;
+        if (cu.cuEventElapsedTime(&ms, e->event_start, e->event_end) == 0) e->gpu_ms = ms;
+    }
+    // Without a delta of this plan there is nothing to apply again: such a frame passes through.
+    const int mode = f->mode == VD_SHARED_FULL ? VD_SHARED_FULL : (f->mode == VD_SHARED_REUSE && e->delta_valid ? VD_SHARED_REUSE : VD_SHARED_BYPASS);
+    const bool full = mode == VD_SHARED_FULL;
+    int prep = 0;
+    bool use_history = false;
+    if (full) begin_frame(e, f->temporal == VD_TEMPORAL_MOTION ? VD_TEMPORAL_ZERO : f->temporal, f->reset, &prep, &use_history);
+
+    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
+    wait.params.fence.value = f->wait_value;
+    if (check(cu.cuWaitExternalSemaphoresAsync(&e->shared_fence, &wait, 1, e->stream), "cuWaitExternalSemaphoresAsync")) return -1;
+    // From here on the fence must be signalled whatever happens, or the caller's queue would wait for ever.
+    int status = 0;
+    if (full) {
+        status = check(cu.cuEventRecord(e->event_start, e->stream), "cuEventRecord");
+        CUdeviceptr source = e->shared_ptr[0], color = e->buffers[size_t(e->buf_input)];
+        int width = f->width, height = f->height, pitch = f->pitch, format = f->format, hp = e->plan->hp, wp = e->plan->wp;
+        void* arguments[] = {&source, &color, &width, &height, &pitch, &format, &hp, &wp};
+        if (!status) status = launch_flat(e, e->fn_shared_down, (unsigned long long)hp * (unsigned long long)wp, arguments, "cuLaunchKernel shared_down");
+        if (!status) status = run_section(e, "prep" + std::to_string(prep));
+        if (!status) status = e->net_graph ? check(cu.cuGraphLaunch(e->net_graph, e->stream), "cuGraphLaunch net") : run_section(e, "net");
+        if (!status) status = run_section(e, std::string("compose") + (use_history ? "1" : "0") + "0");
+    }
+    if (!status) {
+        CUdeviceptr source = e->shared_ptr[0], delta = e->buffers[size_t(e->buf_output)], result = e->shared_ptr[1];
+        CUdeviceptr osd = e->osd_w > 0 ? e->osd_device : 0;
+        int width = f->width, height = f->height, pitch = f->pitch, format = f->format, hp = e->plan->hp, wp = e->plan->wp, split = f->split_x;
+        int osd_w = osd ? e->osd_w : 0, osd_h = osd ? e->osd_h : 0, osd_x = f->osd_x, osd_y = f->osd_y;
+        int flags = mode == VD_SHARED_BYPASS ? 1 : 0;
+        void* arguments[] = {&source, &delta, &result, &width, &height, &pitch, &format, &hp, &wp, &split, &osd, &osd_w, &osd_h, &osd_x, &osd_y, &flags};
+        status = launch_flat(e, e->fn_shared_apply, (unsigned long long)width * (unsigned long long)height, arguments, "cuLaunchKernel shared_apply");
+    }
+    if (!status && full) status = check(cu.cuEventRecord(e->event_end, e->stream), "cuEventRecord");
+    const std::string failure = status ? g_error : std::string();
+    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
+    signal.params.fence.value = f->signal_value;
+    const int signalled = check(cu.cuSignalExternalSemaphoresAsync(&e->shared_fence, &signal, 1, e->stream), "cuSignalExternalSemaphoresAsync");
+    cu.cuStreamQuery(e->stream);        // hand the batched launches to the GPU now
+    if (status) {
+        // The frame is incomplete. If the signal was queued the caller may still wait for it (and must then not
+        // use the result); that is reported as 1, any other failure as -1.
+        e->history_valid = false;
+        e->delta_valid = false;
+        g_error = failure;
+        return signalled ? -1 : 1;
+    }
+    if (signalled) return -1;
+    if (full) {
+        e->history_valid = true;
+        e->delta_valid = true;
+        e->frame_index++;
+        e->shared_timing = true;
+    }
+    return 0;
+}
+
+int vd_shared_set_osd(VdEngine* e, const void* pixels, int width, int height)
+{
+    if (!pixels || width <= 0 || height <= 0) {
+        e->osd_w = e->osd_h = 0;
+        return 0;
+    }
+    const size_t count = size_t(width) * size_t(height);
+    if (count > size_t(VD_OSD_MAX_PIXELS)) return fail("the text bitmap is too large");
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    if (!e->osd_device) {
+        CUdeviceptr device = 0;
+        if (check(cu.cuMemAlloc_v2(&device, size_t(VD_OSD_MAX_PIXELS) * 4), "cuMemAlloc (text bitmap)")) return -1;
+        for (void*& host : e->osd_host) {
+            if (check(cu.cuMemAllocHost_v2(&host, size_t(VD_OSD_MAX_PIXELS) * 4), "cuMemAllocHost (text bitmap)")) {
+                cu.cuMemFree_v2(device);
+                return -1;
+            }
+        }
+        e->osd_device = device;
+    }
+    // Two staging buffers in turn: the upload of the previous bitmap may still be queued behind a running frame.
+    e->osd_slot ^= 1;
+    std::memcpy(e->osd_host[e->osd_slot], pixels, count * 4);
+    if (check(cu.cuMemcpyHtoDAsync_v2(e->osd_device, e->osd_host[e->osd_slot], count * 4, e->stream), "upload (text bitmap)")) {
+        e->osd_w = e->osd_h = 0;
+        return -1;
+    }
+    e->osd_w = width;
+    e->osd_h = height;
+    return 0;
+}
+
+int vd_debug_read(VdEngine* e, int what, void* destination, unsigned long long bytes)
+{
+    Scope scope(e);
+    if (!scope.ok) return fail("cannot make the CUDA context current");
+    if (check(cu.cuStreamSynchronize(e->stream), "cuStreamSynchronize")) return -1;
+    CUdeviceptr source = 0;
+    unsigned long long available = 0;
+    if (what == 0 || what == 1) {
+        source = e->shared_ptr[what];
+        available = e->shared_bytes[what];
+    } else if ((what == 2 || what == 3) && e->plan) {
+        const int index = what == 2 ? e->buf_input : e->buf_output;
+        source = e->buffers[size_t(index)];
+        available = e->plan->buffers[size_t(index)].bytes;
+    }
+    if (!source || bytes > available) return fail("nothing to read back, or the request is larger than the buffer");
+    return check(cu.cuMemcpyDtoH_v2(destination, source, size_t(bytes)), "cuMemcpyDtoH");
+}
+
+}  // extern "C"
