@@ -1,10 +1,13 @@
 // D3D12 stand-in for a game: a borderless window with a flip-model swap chain that pans an image.
 //   fakegame12 <image.bgra> <width> <height> [--adapter nvidia|amd|default] [--seconds n] [--fps n] [--speed px/s] [--load taps]
-//              [--format bgra8|rgba8|rgb10] [--window WxH] [--vsync]
+//              [--format bgra8|rgba8|rgb10] [--window WxH] [--vsync] [--hdr] [--resize WxH@seconds] [--teardown]
 //              [--inline pack [--size WxH] [--split] [--temporal off] [--dump dir] [--dump-frame n]
 //                             [--reuse n] [--bypass] [--osd]]
-// Without --inline it is a plain game, the target for the injected hook. With --inline it calls the bridge itself,
-// which tests the shared-buffer path without any injection. Esc or a mouse click closes it.
+// Without --inline it is a plain game, the target for the injected hook and for the ReShade add-on. With --inline
+// it calls the bridge itself, which tests the shared-buffer path without any injection. Esc or a mouse click closes it.
+//   --hdr        declares the swap chain HDR10 (ST.2084, BT.2020), as a game with HDR switched on does
+//   --resize     resizes the swap chain and the window at that time, waiting only for its own rendering before
+//   --teardown   releases every D3D object before it exits, the device last (the default is to just leave)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -93,6 +96,7 @@ int wmain(int argc, wchar_t** argv)
     if (argc < 4) {
         std::fprintf(stderr, "usage: fakegame12 <image.bgra> <width> <height> [--adapter nvidia|amd|default] [--seconds n] [--fps n] [--speed px/s]\n"
                              "                  [--load taps] [--format bgra8|rgba8|rgb10] [--window WxH] [--vsync]\n"
+                             "                  [--hdr] [--resize WxH@seconds] [--teardown]\n"
                              "                  [--inline pack [--size WxH] [--split] [--temporal off] [--dump dir] [--dump-frame n]]\n");
         return 2;
     }
@@ -102,7 +106,9 @@ int wmain(int argc, wchar_t** argv)
     int window_w = 0, window_h = 0, plan_w = 0, plan_h = 0;
     long dump_frame = 60;
     int reuse = 0;
-    bool vsync = false, bypass = false, osd = false;
+    bool vsync = false, bypass = false, osd = false, hdr = false, teardown = false;
+    int resize_w = 0, resize_h = 0;
+    double resize_at = 0;
     BridgeFrameOptions frame_options;
     for (int i = 4; i < argc; i++) {
         const std::wstring a = argv[i];
@@ -115,6 +121,9 @@ int wmain(int argc, wchar_t** argv)
         else if (a == L"--format" && more) format_name = argv[++i];
         else if (a == L"--window" && more) swscanf(argv[++i], L"%dx%d", &window_w, &window_h);
         else if (a == L"--vsync") vsync = true;
+        else if (a == L"--hdr") hdr = true;
+        else if (a == L"--resize" && more) swscanf(argv[++i], L"%dx%d@%lf", &resize_w, &resize_h, &resize_at);
+        else if (a == L"--teardown") teardown = true;
         else if (a == L"--inline" && more) inline_pack = argv[++i];
         else if (a == L"--size" && more) swscanf(argv[++i], L"%dx%d", &plan_w, &plan_h);
         else if (a == L"--split") frame_options.split = true;
@@ -199,6 +208,16 @@ int wmain(int argc, wchar_t** argv)
     IDXGISwapChain3* swapchain = nullptr;
     if (!check(swapchain1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapchain)), "IDXGISwapChain3")) return 1;
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    if (hdr) {
+        const DXGI_COLOR_SPACE_TYPE hdr10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        UINT support = 0;
+        if (FAILED(swapchain->CheckColorSpaceSupport(hdr10, &support)) || !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ||
+            FAILED(swapchain->SetColorSpace1(hdr10))) {
+            std::fprintf(stderr, "the swap chain does not take the HDR10 colour space\n");
+            return 1;
+        }
+        std::printf("colour space: HDR10 (ST.2084, BT.2020)\n");
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
     heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -380,11 +399,32 @@ int wmain(int argc, wchar_t** argv)
     const double start = now_s();
     long frames = 0, processed = 0, osd_frames = 0;
     double next = start, osd_time = -1.0;
+    UINT64 rendered_value = 0;      // --resize: the game's own rendering of the last frame
     while (!g_quit && now_s() - start < seconds) {
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        if (resize_w > 0 && now_s() - start >= resize_at) {
+            // Like a game changing its resolution: it waits for what it rendered itself, not for what others
+            // put on its queue afterwards, lets go of the buffers and asks for new ones.
+            wait_fence(rendered_value);
+            for (auto& backbuffer : backbuffers) {
+                backbuffer->Release();
+                backbuffer = nullptr;
+            }
+            if (!check(swapchain->ResizeBuffers(kBuffers, UINT(resize_w), UINT(resize_h), format, sd.Flags), "ResizeBuffers")) return 1;
+            for (UINT i = 0; i < kBuffers; i++) {
+                if (!check(swapchain->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&backbuffers[i])), "GetBuffer")) return 1;
+                device->CreateRenderTargetView(backbuffers[i], nullptr, rtvs[i]);
+                buffer_done[i] = 0;
+            }
+            window_w = resize_w;
+            window_h = resize_h;
+            SetWindowPos(hwnd, nullptr, 0, 0, window_w, window_h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            std::printf("resized to %dx%d after %ld frames\n", window_w, window_h, frames);
+            resize_w = 0;
         }
         const UINT index = swapchain->GetCurrentBackBufferIndex();
         wait_fence(buffer_done[index]);
@@ -408,6 +448,10 @@ int wmain(int argc, wchar_t** argv)
         list->Close();
         ID3D12CommandList* lists[1] = {list};
         queue->ExecuteCommandLists(1, lists);
+        if (resize_w > 0) {
+            queue->Signal(fence, ++fence_value);
+            rendered_value = fence_value;
+        }
 
         if (engine) {
             BridgeFrameOptions options = frame_options;
@@ -446,5 +490,27 @@ int wmain(int argc, wchar_t** argv)
     std::printf("\n");
     bridge.shutdown();
     if (engine) vd_destroy(engine);
+    if (teardown) {
+        // What a game that shuts down in order does. Whoever sits between the game and D3D (ReShade and its
+        // add-ons, for one) gets to see the swap chain and the device go away.
+        for (auto& backbuffer : backbuffers) backbuffer->Release();
+        swapchain->Release();
+        swapchain1->Release();
+        texture->Release();
+        upload->Release();
+        pso->Release();
+        root->Release();
+        list->Release();
+        for (auto& allocator : allocators) allocator->Release();
+        fence->Release();
+        rtv_heap->Release();
+        srv_heap->Release();
+        queue->Release();
+        const ULONG left = device->Release();
+        if (adapter) adapter->Release();
+        factory->Release();
+        DestroyWindow(hwnd);
+        std::printf("teardown: the device was released with %lu reference(s) left\n", left);
+    }
     return 0;
 }

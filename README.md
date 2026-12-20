@@ -5,6 +5,7 @@
 - **原生 Volta `sm_70` 内核**：手写 WMMA（`m16n16k16` / `m32n8k16`）分块矩阵乘、融合窗口注意力与 FP16x2 向量化算子，结合 CUDA Graph 静态捕获，在 V100 上实现 **4.1–14.8 ms** 级全网推理（对比官方参考输出 **PSNR 48.4 dB**）。
 - **零拷贝 D3D12↔CUDA 桥接**：通过 D3D12 共享提交堆与共享围栏（`ID3D12Fence`）直接在显存内完成降采样、神经渲染、Delta 合成与 OSD 绘制，全程不经过 PCIe 回读。
 - **非侵入式注入加载器**：参考 XXMI-Launcher 架构实现 `dlss5.exe` + `voltanr_hook.dll`，支持 `DIRECT`（进程创建注入）与 `HOOK`（`WH_CBT` / 定点 `WH_GETMESSAGE` 热挂载）双模式，**不修改游戏目录任何文件**。
+- **ReShade 插件接入**：`volta-dlss5.addon64` 随 ReShade（“完整插件支持”版）加载，DLSS 5 先于 ReShade 滤镜执行，滤镜叠加在处理后的画面上；设置面板是 ReShade 界面里的一个标签页。
 - **4K 实机验证通过**：已在《白银之城》、《异环》与《最后的生还者 第一部》三款 D3D12 游戏中完成 4K（`3840x2160`）长时实机验证。
 
 ---
@@ -51,6 +52,8 @@ flowchart LR
 
 项目同时保留了独立外部覆盖层主机 [`voltanr.exe`](src/native/voltanr.cpp)（基于 DXGI Desktop Duplication 与 `WDA_EXCLUDEFROMCAPTURE`），作为无法或不希望进行进程内注入时的备选路径；日常性能优先场景一律以 `dlss5.exe` + `voltanr_hook.dll` 为主方案。
 
+第三种接入方式是 ReShade 插件 [`volta-dlss5.addon64`](src/native/addon.cpp)：已经在用 ReShade 叠滤镜的游戏里，把插件和模型包放到游戏目录即可，不需要加载器。它与 Hook 方案共用同一套 `D3D12Bridge` 和 `vdlss` 运行时，只是取帧的位置换成了 ReShade 的 `present` 事件。三种方式互相独立，见[快速上手](#快速上手)第 5 节。
+
 ---
 
 ## 核心技术实现
@@ -79,6 +82,14 @@ flowchart LR
 - **零静态图形依赖**：`voltanr_hook.dll` 不静态链接 `d3d12.dll`、`dxgi.dll` 或 `nvcuda.dll`；在全局 `WH_CBT` 钩子期间短暂进入非目标桌面进程时不做任何加载和初始化，直接返回。
 - **三级 CommandQueue 解析**：优先从 `CreateSwapChain*`（Tier 1）与 `ResizeBuffers1`（Tier 2）精确捕获呈现队列，对已启动游戏热挂载时自动回退至同设备 `ExecuteCommandLists` 观测（Tier 3）。
 - **跨完整性级别 IPC**：通过 `Local\VoltaNRHookConfig` 与自定义 SDDL 安全描述符（[`hook_ipc.h`](src/native/hook_ipc.h)），支持管理员权限加载器与普通/管理员权限游戏进程无缝通信，并可将提权后的日志实时镜像回终端。
+
+### 4. ReShade 插件（`src/native/addon.cpp`、`nr_session.cpp`）
+
+- **执行位置**：D3D12 下 ReShade 的 `present` 事件先于它自己渲染滤镜和界面，插件在这里通过 `get_native()` 取得真实的设备、命令队列与交换链并交给 `D3D12Bridge`，所以网络看到的是游戏原始画面，ReShade 滤镜作用在处理结果上（[`test_addon.py`](src/tools/test_addon.py) 用一个反色滤镜逐像素验证了这一点）。
+- **与接入方式无关的会话层**：[`nr_session.h`](src/native/nr_session.h) 的 `NrSession` 负责后台加载模型包、选择交换链、校验显卡与色彩空间、驱动桥接并汇报状态；插件本身只剩事件转发、配置与界面。
+- **MSVC 与 MinGW 的 ABI 差异**：ReShade 用 MSVC 编译，本项目用 llvm-mingw。两者只在“按值返回结构体”的函数上不一致，因此插件只调用返回标量、指针或无返回值的 ReShade 接口，以及不返回 `ImVec2` / `ImVec4` 的 ImGui 函数（规则写在 [`reshade_shim.h`](src/native/reshade_shim.h)）。
+- **卸载与退出**：游戏销毁设备时 ReShade 调用 `AddonUninit`，插件等待加载线程、释放桥接与引擎；游戏不销毁设备直接退出时，只在 `DllMain` 里向 ReShade 注销回调，不碰 D3D 与 CUDA。
+- **与 Hook 方案共存**：若 `voltanr_hook.dll` 已接管同一个游戏（由 `dlss5.exe` 的目标列表判定），插件自动待命，画面只处理一次。
 
 ---
 
@@ -176,6 +187,27 @@ init_delay_ms=500
 .\build\native\voltanr.exe --elevate --size 1280x720 --smooth --stats
 ```
 
+**5. ReShade 插件（与 ReShade 滤镜叠加使用，不需要 `dlss5.exe`）**
+
+1. 给游戏安装 **ReShade 6.8.0 或更新版本的“完整插件支持”（with full add-on support）版**。从 reshade.me 首页直接下载的标准版不会加载任何 `.addon64` 文件；带插件支持的版本没有签名，只应在单机游戏里使用。如果游戏目录里已经有别的 `dxgi.dll`（其他补丁的代理 DLL），把 ReShade 的 DLL 命名为 `d3d12.dll` 即可与它共存。
+2. 把 `build\native\volta-dlss5.addon64` 与模型包 `vdlss_small.pack` 复制到 ReShade 所在的游戏目录（`dxgi.dll` / `d3d12.dll` 旁边）。模型包也可以放在 `%LOCALAPPDATA%\Volta-DLSS5\vdlss_small.pack` 供多个游戏共用，或用 `PackPath` 指定。游戏运行中途才放进去也可以，插件会自动加载。
+3. 启动游戏，按 `Home` 打开 ReShade 界面，进入 **Volta DLSS 5** 标签页。如果 ReShade 的窗口布局是装插件之前保存的，面板会先以浮动小窗出现，拖到标签栏即可停靠。
+
+面板第一行是状态（已启用 / 正在加载 / 出错原因），下面依次是视图（NR / 原始 / 分屏）、强度、风格、推理分辨率、网络运行频率（每帧 / 1/2 / 1/3）、局部色调与结构，以及性能统计和诊断帧导出。界面语言跟随 ReShade（简体中文或英文）。设置保存在 ReShade.ini 的 `[VOLTA-DLSS5]` 一节：
+
+| 键 | 说明 |
+| :--- | :--- |
+| `Enabled` / `View` | 开关；视图 `0` NR、`1` 原始、`2` 分屏 |
+| `Intensity` / `Tone` / `Structure` | 整体强度、局部色调、结构，均为 `0..1`（默认 `1`） |
+| `Style` | `0` Standard、`1` Natural、`2` Cinematic |
+| `Width` / `Height` | 推理分辨率，须是模型包里的一档；`0` 为自动（不超过 `MaxHeight`，默认 `1080`） |
+| `Reuse` | 每次全网推理后复用 Delta 的帧数（`0` / `1` / `2`） |
+| `ShowStats` | 左上角性能统计 |
+| `PackPath` / `DumpDir` | 模型包路径、诊断帧目录（相对路径以插件所在目录为准） |
+| `Language` | `en` 或 `zh-CN`，覆盖跟随 ReShade 的默认行为 |
+
+`dlss5.exe` 与插件不需要同时使用：若 `dlss5.exe` 已经接管了同一个游戏，插件会显示“待命中”并且不做任何处理。
+
 ---
 
 ## 命令行参数与热键
@@ -217,6 +249,8 @@ init_delay_ms=500
 | `Ctrl+Alt+F6` | 导出诊断帧 | 将原图、合成结果、降采样输入与 `delta.r10` 写入 `dump12_hook/frameNNN` |
 | `Ctrl+Alt+F9` | 退出外部覆盖层 | 仅 `voltanr.exe` 使用 |
 
+ReShade 插件支持其中的 `F10`、`F11`、`F7`、`F6`（ReShade 界面打开时同样有效）；分辨率、风格与复用周期在它的面板里切换，性能统计由 ReShade 绘制在滤镜之后，诊断帧写入插件旁的 `volta-dlss5-dump\frameNNN`。
+
 ---
 
 ## 从源码构建与回归测试
@@ -228,7 +262,13 @@ init_delay_ms=500
 ```powershell
 # 编译 vdcli.exe, voltanr.exe, dlss5.exe, voltanr_hook.dll, fakegame.exe, fakegame12.exe
 .\tools\venv\Scripts\python.exe .\src\tools\build_native.py
+
+# ReShade 插件另需 ReShade 6.8.0 与 Dear ImGui 1.92.5 的头文件（下载到 tools/reshade-sdk，逐个校验 SHA-256）
+.\tools\venv\Scripts\python.exe .\src\tools\fetch_reshade_sdk.py
+.\tools\venv\Scripts\python.exe .\src\tools\build_native.py addon addon_capture
 ```
+
+没有这些头文件时，`build_native.py` 会跳过 `addon` 与 `addon_capture` 两个目标，其余目标不受影响。插件按 ReShade 6.8.0 的插件 API（版本 20）编写，更新的 ReShade 向下兼容（`test_addon.py` 在 6.8.0 下整套通过，6.9.1 下同样验证过）。
 
 ### 2. GEMM 自动调优与模型包导出
 
@@ -264,7 +304,12 @@ init_delay_ms=500
 
 # 5. 将游戏内 F6 导出的诊断帧转存为 PNG 并校验误差
 .\tools\venv\Scripts\python.exe .\src\tools\check_shared_dump.py .\build\native\dump12_hook\frame000
+
+# 6. ReShade 插件：fakegame12 + ReShade 6.8.0（完整插件支持版）下的 15 组回归
+.\tools\venv\Scripts\python.exe .\src\tools\test_addon.py
 ```
+
+`test_addon.py` 覆盖三种后台缓冲格式、分屏、Delta 复用、开着 ReShade 滤镜、缺少模型包、模型包中途到位、游戏在另一块显卡上渲染、HDR、运行中改分辨率、游戏正常销毁设备与直接退出、与 `voltanr_hook.dll` 共存、运行中按快捷键切换分屏（ReShade 界面关闭与打开两种情况），以及 Direct3D 11 游戏（只给出说明，画面与不装插件时相同）。除了校验诊断帧，它还通过第二个仅供测试的插件（[`addon_capture.cpp`](src/native/addon_capture.cpp)）取回 ReShade 最终呈现的那一帧做逐像素比对。加 `--screenshots <目录>` 可以把面板和性能统计截成 PNG。
 
 ---
 
@@ -298,6 +343,10 @@ Volta-DLSS5/
 │   │   ├── hook.cpp             # voltanr_hook.dll（COM VTable Hook + 热键 + OSD）
 │   │   ├── loader.cpp           # dlss5.exe（XXMI 风格 DIRECT / HOOK 加载器）
 │   │   ├── hook_ipc.h           # 跨权限共享内存与事件 IPC 定义
+│   │   ├── addon.cpp            # volta-dlss5.addon64（ReShade 插件：事件、配置、面板）
+│   │   ├── nr_session.h / .cpp  # 与接入方式无关的会话层（引擎加载、交换链选择、状态）
+│   │   ├── reshade_shim.h       # ReShade / ImGui 头文件入口与 MSVC↔MinGW ABI 规则
+│   │   ├── addon_capture.cpp    # 仅供测试的第二个插件：取回 ReShade 最终呈现的帧
 │   │   ├── voltanr.cpp          # voltanr.exe（备选零注入桌面捕获覆盖层主机）
 │   │   ├── vdcli.cpp            # 离线单帧/压测 CLI
 │   │   └── fakegame.cpp / 12.cpp# D3D11 / D3D12 回归测试宿主
@@ -315,4 +364,5 @@ Volta-DLSS5/
 - **`DIRECT` 注入报错 `VirtualAllocEx failed (error 5)`**：部分 Steam DRM 或启用进程缓解策略的游戏（如 `tlou-i.exe`）会在进程初创瞬间拒绝跨进程内存分配，改用 `--mode hook`（支持启动前预挂与运行中热挂载）即可绕过该问题。
 - **时序与复用说明**：由于不接入游戏内部运动矢量，当前采用 `temporal=zero` 历史模式；开启 `--reuse 1` / `2` 可进一步提高帧率，但在镜头极速甩动时可能出现轻微 1 帧光影滞后，可随时按 `Ctrl+Alt+F5` 切回 `1/1`。
 - **WDDM 下的网络耗时读数**：在部分游戏或 `reuse > 0` 场景下，WDDM 会将游戏下一帧 D3D12 渲染与 CUDA 推理交替调度，导致 OSD 中的 `ms` 读数包含穿插进来的 D3D12 时间片（此时纯网络耗时未变，实际总帧率通常反而更高）。
-- **免责声明**：本项目的进程内 Hook 方案（`dlss5.exe` / `voltanr_hook.dll`）仅供技术研究与本地单机/个人环境测试；在启用反作弊的联网游戏中使用任何 DLL 注入均存在潜在账号风控风险，请自行评估并承担责任。本仓库不包含任何 NVIDIA 专有二进制或模型权重文件。
+- **ReShade 插件的限制**：只支持 Direct3D 12 游戏与 SDR 输出（D3D11 / Vulkan 游戏、开启 HDR 时面板会说明原因，画面不做处理）；必须使用 ReShade 的“完整插件支持”版；推理分辨率的快捷键切换、运动矢量与帧生成配合尚未实现。游戏以 HDR 输出时需要先关闭 Windows 或游戏内的 HDR。除 `test_addon.py` 的自动化验证外，该接入方式在《最后的生还者 第一部》上做过短时实机试用（ReShade 6.8.0 以 `d3d12.dll` 安装并叠加一组滤镜预设，4K `R10G10B10A2` SDR 输出）：`1280x720` 推理 42–45 fps、`1920x1080` 推理 31 fps，与 Hook 方案同档位的实测帧率一致，导出的诊断帧通过了逐像素校验；尚未做长时游玩测试。
+- **免责声明**：本项目的进程内方案（`dlss5.exe` / `voltanr_hook.dll`，以及随 ReShade 加载的 `volta-dlss5.addon64`）仅供技术研究与本地单机/个人环境测试；在启用反作弊的联网游戏中使用任何 DLL 注入或 ReShade 插件均存在潜在账号风控风险，请自行评估并承担责任。本仓库不包含任何 NVIDIA 专有二进制或模型权重文件。
