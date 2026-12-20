@@ -1,11 +1,17 @@
 # Build outputs, compiled binaries, exported packs, PTX cache, and test dumps
 /build/
 
-# Downloaded archives, proprietary models/weights, local toolchains, and third-party repos
+# Local development plans and agent notes
+/notes/
+
+# Downloaded archives, proprietary models/weights, and third-party repos
 /downloads/
 /models/
 /third_party/
-/tools/
+
+# Local toolchains live in subfolders of tools/ (llvm-mingw, cuda, venv, reshade-sdk, ...);
+# the project's own scripts are the files directly in tools/ and are tracked
+/tools/*/
 
 # Python caches
 __pycache__/
