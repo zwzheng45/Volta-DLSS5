@@ -1,4 +1,5 @@
 # Volta-DLSS5
+## 一键整合包可在 [Release](https://github.com/zwzheng45/Volta-DLSS5/releases) 中获取
 
 在 **NVIDIA Volta（`sm_70` / Tesla V100、Titan V）** 架构上原生运行 **DLSS 5（Neural Rendering，`nvngx_dlssnr.dll` 310.9.16 Small 31-block）** 的独立 CUDA 推理引擎与 Windows D3D11 / D3D12 游戏集成框架。
 
