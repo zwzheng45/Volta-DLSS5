@@ -368,9 +368,6 @@ ReShade 插件的快捷键在 ReShade 界面打开时同样有效，诊断帧默
 .\tools\venv\Scripts\python.exe .\tools\package_addon.py
 ```
 
-本地自用离线包（不随源码仓库分发）：
-- 加 `--one-click`（需本机准备 `build/packs/vdlss_small.pack` 与 `build/optiscaler-pinned/`）：额外生成 `build/Volta-DLSS5-ReShade-OneClick.zip`。
-- 加 `--inject-one-click`（或直接运行 `tools/package_inject_packs.py`）：额外生成面向《白银之城》与《异环》的独立 GUI 外部注入离线包（`Volta-DLSS5-SilverPalace-OneClick.zip`、`Volta-DLSS5-NTE-OneClick.zip`）。
 
 ### 4. 自动化测试与回归套件
 

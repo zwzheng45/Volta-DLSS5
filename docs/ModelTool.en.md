@@ -50,10 +50,6 @@ Use any of these options so the ReShade add-on can find the pack.
 2. Share the pack across games by saving it at `%LOCALAPPDATA%\Volta-DLSS5\vdlss_small.pack`.
 3. Set `PackPath` under `[VOLTA-DLSS5]` in `ReShade.ini` to a custom path.
 
-### Safety and distribution
-
-The template contains compiled code that runs on the GPU. Obtain it from a trusted source or build it yourself. SHA-256 verification detects corruption or version mismatches. It does not authenticate the publisher. Do not distribute the generated model pack, original weights, or proprietary third-party DLLs with a release.
-
 ---
 
 ## Building and testing the template for development

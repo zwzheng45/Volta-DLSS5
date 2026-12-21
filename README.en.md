@@ -396,11 +396,6 @@ By default, `build_native.py` writes the binaries to `build/native/`.
 .\tools\venv\Scripts\python.exe .\tools\package_addon.py
 ```
 
-You can also build offline archives for personal use. The source repository excludes these packages.
-
-- Pass `--one-click` to also build `build/Volta-DLSS5-ReShade-OneClick.zip`. This requires `build/packs/vdlss_small.pack` and `build/optiscaler-pinned/` on the local system.
-- Pass `--inject-one-click` or run `tools/package_inject_packs.py` directly to build standalone offline packages with graphical launchers for Silver Palace and Neverness to Everness (`Volta-DLSS5-SilverPalace-OneClick.zip` and `Volta-DLSS5-NTE-OneClick.zip`).
-
 ### 4. Automated tests and regression suites
 
 ```powershell
