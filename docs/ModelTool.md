@@ -1,5 +1,7 @@
 # 在本机生成 Small 模型包
 
+**简体中文** | [English](ModelTool.en.md)
+
 本仓库与标准发行包不包含专有模型权重。通过纯 CPU 命令行工具 `model_tool.exe` 与无权重模板 `vdlss_small.vdt`，你可以在本机 Windows x64 环境下直接将自备权重构建为经过 SHA-256 校验的 `vdlss_small.pack`，**无需安装 Python、CUDA Toolkit 或启动游戏**。
 
 ---

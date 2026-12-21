@@ -1,5 +1,7 @@
 # Volta DLSS 5 ReShade 插件指南
 
+**简体中文** | [English](ReShade.en.md)
+
 `volta-dlss5.addon64` 是面向 **NVIDIA Volta（Tesla V100 / Titan V）** 的 ReShade 64 位插件，支持 **D3D11 与 D3D12** 游戏以及 **SDR、HDR10 与 scRGB** 画面输出，内置中英双语配置面板、外观与多遍调节、滤镜排序及 D3D12 超分管线接入。请在允许加载插件与模组的单机游戏中使用。
 
 ---

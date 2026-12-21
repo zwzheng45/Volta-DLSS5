@@ -26,9 +26,6 @@ FILES = {
     "Volta-Setup.exe": SETUP,
     "INSTALLER-NOTICES.txt": WORK / "INSTALLER-NOTICES.txt",
     "LICENSE": ROOT / "LICENSE",
-    "docs/ReShade.md": ROOT / "docs" / "ReShade.md",
-    "docs/ModelTool.md": ROOT / "docs" / "ModelTool.md",
-    "docs/UpscaleAdapters.md": ROOT / "docs" / "UpscaleAdapters.md",
     "volta-dlss5.addon64": BIN / "volta-dlss5.addon64",
     "reshade-shaders/Shaders/VoltaDLSS5.fx": BIN / "VoltaDLSS5.fx",
     "model-tool/model_tool.exe": BIN / "model_tool.exe",
@@ -47,6 +44,8 @@ Leave Automatic selected and click Install. Setup downloads and verifies missing
 If DLSS is detected, select DLSS in the game. Press Home to open the Volta DLSS 5 panel.
 Setup also checks native FSR and XeSS. Review the file changes before approving. Use Check & Repair after game updates.
 Close the game before installing, updating or uninstalling. Use only with single-player games that allow mods.
+See the [ReShade guide](docs/ReShade.en.md), [model pack guide](docs/ModelTool.en.md)
+and [D3D12 upscaling adapter guide](docs/UpscaleAdapters.en.md).
 """
 QUICK_START = r"""Volta DLSS 5  /  ReShade  /  离线一键包
 Windows x64  ·  Tesla V100 / Titan V  ·  D3D11 / D3D12
@@ -87,6 +86,17 @@ ReShade 6.8.0 with full add-on support · https://github.com/crosire/reshade/tre
 OptiScaler v10.0.0-pre1_20261217_ce7aba6e · https://github.com/optiscaler/OptiScaler/tree/ce7aba6e
 OptiScaler, XeSS and FidelityFX binaries · https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261217
 """
+
+
+def packaged_guides() -> dict[str, str]:
+    # Keep links between guides local. The source tree and its README are not in the ZIP.
+    source = "https://github.com/zwzheng45/Volta-DLSS5/blob/master/"
+    guides = {}
+    for name in ("ReShade", "ModelTool", "UpscaleAdapters"):
+        for suffix in (".md", ".en.md"):
+            path = f"docs/{name}{suffix}"
+            guides[path] = (ROOT / path).read_text(encoding="utf-8").replace("](../", f"]({source}")
+    return guides
 
 
 def third_party() -> str:
@@ -161,7 +171,7 @@ def main() -> None:
         raise SystemExit("Expected a weight-free template from tools/model_template.py")
     from build_installer import main as build_setup
     build_setup()
-    write_zip(OUTPUT, FILES, {"README.md": README, "THIRD_PARTY.txt": third_party()},
+    write_zip(OUTPUT, FILES, {"README.md": README, "THIRD_PARTY.txt": third_party(), **packaged_guides()},
               [f"optional/{folder}/backend/" for folder in ADAPTERS])
     if args.one_click:
         offline_zip(header[40:72].hex())

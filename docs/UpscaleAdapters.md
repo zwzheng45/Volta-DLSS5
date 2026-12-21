@@ -1,5 +1,7 @@
 # D3D12 超分适配器与 OptiScaler 集成指南
 
+**简体中文** | [English](UpscaleAdapters.en.md)
+
 Volta DLSS 5 的 D3D12 超分适配器可在游戏执行超分（DLSS / FSR / XeSS）时捕获场景色、运动矢量与深度纹理，使神经渲染支持**带运动与深度遮挡检测的时序历史**以及**超分前 / 超分后场景处理**。请仅在允许加载插件与模组的单机游戏中使用。
 
 [图形化安装器](ReShade.md#用安装器部署)与源码部署脚本可自动同时接入 DLSS、原生 FSR 与原生 XeSS；进游戏后以游戏实际调用的接口为准。单独复制 `volta-dlss5.addon64` 不会自动安装适配器或 OptiScaler。
