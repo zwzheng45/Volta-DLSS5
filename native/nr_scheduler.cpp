@@ -27,16 +27,26 @@ struct Slot {
         until = FAILED(queue->Signal(retired.Get(), value)) ? UINT64_MAX : value;
     }
 };
-struct Key {
+struct SceneKey {
     uintptr_t context;
     int route, backend, stage;
     UINT width, height, out_width, out_height;
     UINT x, y, mx, my;
     DXGI_FORMAT format;
-    UINT mw, mh, dw, dh;
+    UINT mw, mh;
+    bool operator==(const SceneKey&) const = default;
+};
+struct Key {
+    SceneKey scene;
+    UINT dw, dh;
     float depth_bias;
     bool inverted;
-    bool operator==(const Key&) const = default;
+    bool continues(const Key& prior) const {
+        // Depth is optional for reprojection. Its layout matters only if both
+        // frames supply a map that the shader will actually compare.
+        return scene == prior.scene && (!dw || !prior.dw ||
+            (dw == prior.dw && dh == prior.dh && depth_bias == prior.depth_bias && inverted == prior.inverted));
+    }
 };
 struct State {
     std::mutex mutex;
@@ -79,10 +89,12 @@ struct State {
     ComPtr<ID3D12Resource> last_delta, last_depth, last_scene;
     float last_exposure = 1;
     UINT64 last_token = 0;
+    bool last_applied = false;
     Key key{}, previous{};
     void reset_history() {
         last_delta.Reset(); last_depth.Reset(); last_scene.Reset();
         last_token = 0;
+        last_applied = false;
         previous = {};
     }
     void settings_changed() {
@@ -257,7 +269,8 @@ void stage(Slot& slot, int position)
     auto& m = s.packet.vectors.motion;
     // Decide before recording any write to the game. Present can still use
     // motion for model history, independently of scene reprojection.
-    if (s.position == NR_AUTOPOS && (!s.packet.vectors.depth || s.settle)) return;
+    if (s.position == NR_AUTOPOS && (s.settle || (m.reset && !s.last_applied) ||
+                                    (!s.packet.vectors.depth && !s.last_delta))) return;
     if (!src || !m.texture || (pre && !shader_read(f.color_state)) ||
         (!pre && f.output_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && !shader_read(f.output_state))) return;
     const auto d = src->GetDesc();
@@ -271,18 +284,23 @@ void stage(Slot& slot, int position)
         (linear && (!std::isfinite(f.pre_exposure) || f.pre_exposure <= 0 || f.pre_exposure > 65504))) return;
     if (!make_texture(slot.scene, d.Format, w, h, "Scene.original") ||
         !make_texture(slot.result, d.Format, w, h, "Scene.result")) return;
-    s.key = {f.context, f.route, s.packet.backend, position, f.width, f.height, f.out_width, f.out_height,
-             x, y, f.motion.x, f.motion.y,
-             d.Format, m.width, m.height, m.depth_width, m.depth_height, m.depth_bias, m.depth_inverted};
-    const bool reset = m.reset || !s.last_delta || !s.last_scene || s.last_token + 1 != s.packet.token ||
-                       !(s.key == s.previous);
-    m.reset = reset;
+    s.key = {{f.context, f.route, s.packet.backend, position, f.width, f.height, f.out_width, f.out_height,
+              x, y, f.motion.x, f.motion.y, d.Format, m.width, m.height},
+             m.depth_width, m.depth_height, m.depth_bias, m.depth_inverted};
+    const bool continuing = s.last_delta && s.last_scene && s.last_token + 1 == s.packet.token &&
+                            s.key.continues(s.previous);
+    // Auto may enter a new scene only with depth. Once the stream is live,
+    // a missing map just disables occlusion checks for the affected pairs.
+    // A single producer reset on a live scene seeds fresh history in place
+    // even if depth also vanished. Repeated resets cannot consume a delta.
+    if (s.position == NR_AUTOPOS && !continuing && (m.reset || !s.packet.vectors.depth)) return;
+    m.reset = m.reset || !continuing;
     copy(slot.scene.Get(), common, src, pre ? f.color_state : f.output_state, w, h, x, y);
     s.packet.scene = slot.scene;
     s.packet.linear = linear;
     s.packet.exposure = linear ? f.pre_exposure : 1;
     s.packet.stage = position;
-    if (reset) return;
+    if (m.reset) return;
     if (!slot.apply.record(f.list, slot.scene.Get(), slot.result.Get(), s.last_delta.Get(), m,
                            s.last_depth.Get(), s.packet.exposure, s.split, s.last_scene.Get(), s.last_exposure)) {
         s.packet.failed = true;
@@ -619,6 +637,7 @@ void finish(const ScheduledFrame& frame, ID3D12Resource* delta)
         s.last_scene = frame.scene;
         s.last_exposure = frame.exposure;
         s.last_token = frame.token;
+        s.last_applied = frame.applied;
         s.previous = s.presenting.key;
     }
     release_presenting();

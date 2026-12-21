@@ -33,6 +33,7 @@
 #include <mutex>
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -235,7 +236,10 @@ bool config_string(const char* section, const char* key, std::string& value)
 int config_int(const char* key, int fallback)
 {
     std::string text;
-    return config_string(kSection, key, text) && !text.empty() ? std::atoi(text.c_str()) : fallback;
+    if (!config_string(kSection, key, text) || text.empty()) return fallback;
+    char* end = nullptr;
+    const long value = std::strtol(text.c_str(), &end, 10);
+    return *end ? fallback : int(value);
 }
 
 // Numbers are read and written without the C runtime: a game may have switched its locale to a decimal comma,
@@ -272,7 +276,22 @@ void save_float(const char* key, float value)       // 0 <= value < 1000
     reshade::set_config_value(nullptr, kSection, key, static_cast<const char*>(text));
 }
 
-float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+struct PassKeys {
+    const char *follow, *customized, *style, *tone, *structure, *skin;
+};
+constexpr PassKeys kPassKeys[] = {
+    {"Pass2FollowPass1", "Pass2Customized", "Pass2Style", "Pass2Tone", "Pass2Structure", "Pass2Skin"},
+    {"Pass3FollowPass1", "Pass3Customized", "Pass3Style", "Pass3Tone", "Pass3Structure", "Pass3Skin"},
+    {"Pass4FollowPass1", "Pass4Customized", "Pass4Style", "Pass4Tone", "Pass4Structure", "Pass4Skin"},
+};
+
+void sanitize_look(int& style, float& tone, float& structure, int& skin)
+{
+    if (style < 0 || style > 2) style = 0;
+    tone = std::clamp(tone, 0.0f, 1.0f);
+    structure = std::clamp(structure, 0.0f, 1.0f);
+    skin = std::clamp(skin, 0, 100);
+}
 
 // The range of the HDR white setting, in nits (what games offer as "paper white").
 constexpr float kWhiteMin = 80.0f, kWhiteMax = 500.0f;
@@ -283,10 +302,13 @@ NrSettings sanitized(NrSettings s)
     if (s.route < NR_AUTO || s.route > NR_PRESENT) s.route = NR_AUTO;
     if (s.position < 0 || s.position > NR_AUTOPOS) s.position = NR_AUTOPOS;
     if (s.route == NR_PRESENT && s.position > NR_MARKER) s.position = NR_BEFORE_FX;
-    s.intensity = clamp01(s.intensity);
-    s.tone = clamp01(s.tone);
-    s.structure = clamp01(s.structure);
-    s.style = s.style < 0 || s.style > 2 ? 0 : s.style;
+    s.intensity = std::clamp(s.intensity, 0.0f, 1.0f);
+    s.passes = std::clamp(s.passes, 1, 4);
+    s.edit_strength = std::clamp(s.edit_strength, 0.0f, 2.0f);
+    s.delta_passes = std::clamp(s.delta_passes, 0.0f, 3.0f);
+    sanitize_look(s.style, s.tone, s.structure, s.skin);
+    for (auto& p : s.extra)
+        sanitize_look(p.style, p.tone, p.structure, p.skin);
     s.reuse = s.reuse < 0 || s.reuse > 2 ? 0 : s.reuse;
     if (s.temporal < VD_TEMPORAL_OFF || s.temporal > VD_TEMPORAL_MOTION) s.temporal = VD_TEMPORAL_MOTION;
     if (s.width <= 0 || s.height <= 0) s.width = s.height = 0;
@@ -334,6 +356,14 @@ void detect_language()
                 language.find("Hant") == std::string::npos;
 }
 
+void refresh_language()
+{
+    const ULONGLONG tick = GetTickCount64();
+    if (tick - g_language_tick < 1000) return;
+    g_language_tick = tick;
+    detect_language();
+}
+
 #ifdef VOLTA_FRAME_TRACE
 // Configure only subsequently created devices in this process. Recording every
 // draw can change the ordering of Present and the game's upscale submissions.
@@ -363,6 +393,20 @@ void load_config()
     s.tone = config_float("Tone", 1.0f);
     s.structure = config_float("Structure", 1.0f);
     s.style = config_int("Style", 0);
+    s.skin = config_int("Skin", s.skin);
+    s.passes = config_int("Passes", s.passes);
+    s.edit_strength = config_float("EditStrength", s.edit_strength);
+    s.delta_passes = config_float("DeltaPasses", s.delta_passes);
+    for (int i = 0; i < 3; ++i) {
+        const PassKeys& keys = kPassKeys[i];
+        NrPassSettings& p = s.extra[i];
+        p.follow = config_int(keys.follow, 1) != 0;
+        p.customized = !p.follow || config_int(keys.customized, 0) != 0;
+        p.style = config_int(keys.style, s.style);
+        p.tone = config_float(keys.tone, s.tone);
+        p.structure = config_float(keys.structure, s.structure);
+        p.skin = config_int(keys.skin, s.skin);
+    }
     s.width = config_int("Width", 0);
     s.height = config_int("Height", 0);
     s.max_height = config_int("MaxHeight", 1080);
@@ -435,6 +479,20 @@ void save_settings(const NrSettings& s)
     save_float("Tone", s.tone);
     save_float("Structure", s.structure);
     save_int("Style", s.style);
+    save_int("Skin", s.skin);
+    save_int("Passes", s.passes);
+    save_float("EditStrength", s.edit_strength);
+    save_float("DeltaPasses", s.delta_passes);
+    for (int i = 0; i < 3; ++i) {
+        const PassKeys& keys = kPassKeys[i];
+        const NrPassSettings& p = s.extra[i];
+        save_int(keys.follow, p.follow);
+        save_int(keys.customized, p.customized);
+        save_int(keys.style, p.style);
+        save_float(keys.tone, p.tone);
+        save_float(keys.structure, p.structure);
+        save_int(keys.skin, p.skin);
+    }
     save_int("Width", s.width);
     save_int("Height", s.height);
     save_int("Reuse", s.reuse);
@@ -596,7 +654,12 @@ float em(float count) { return ImGui::GetFontSize() * count; }
 // An explanation for the item drawn last, shown while the mouse rests on it.
 void tip_for_item(const char* tip)
 {
-    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tip);
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled) && ImGui::BeginTooltip()) {
+        ImGui::PushTextWrapPos(em(30.0f));
+        ImGui::TextUnformatted(tip);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
 }
 
 // The label of a row; the control follows on the same line.
@@ -605,17 +668,19 @@ void row_label(const char* label, const char* tip)
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(label);
     tip_for_item(tip);
-    ImGui::SameLine(em(9.0f), -1.0f);
+    if (ImGui::GetWindowWidth() >= em(20.0f))
+        ImGui::SameLine(em(g_chinese ? 9.0f : 10.0f), -1.0f);
 }
 
 // Keep short groups visible. Route and placement labels can be wider than
 // ReShade's docked sidebar, especially with a translated interface.
-bool choice_row(const char* label, const char* tip, int* value, const char* const* names, int count, bool dropdown = false)
+bool choice_row(const char* label, const char* tip, int* value, const char* const* names, int count, bool dropdown = false,
+                const char* id = nullptr)
 {
     bool changed = false;
     row_label(label, tip);
-    ImGui::PushID(label);
-    if (dropdown) {
+    ImGui::PushID(id ? id : label);
+    if (dropdown || ImGui::GetWindowWidth() < em(34.0f)) {
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::BeginCombo("##options", names[*value], 0)) {
             for (int i = 0; i < count; i++) {
@@ -637,12 +702,93 @@ bool choice_row(const char* label, const char* tip, int* value, const char* cons
     return changed;
 }
 
-bool slider_row(const char* label, const char* tip, const char* id, float* value)
+bool slider_row(const char* label, const char* tip, const char* id, float* value, float maximum = 1.0f,
+                const char* format = "%.2f")
 {
     row_label(label, tip);
     ImGui::SetNextItemWidth(-1.0f);
-    const bool changed = ImGui::SliderFloat(id, value, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    const bool changed = ImGui::SliderFloat(id, value, 0.0f, maximum, format, ImGuiSliderFlags_AlwaysClamp);
     tip_for_item(tip);
+    return changed;
+}
+
+bool style_row(int& style)
+{
+    const char* const styles[] = {tr("Standard", "标准"), tr("Natural", "自然"), tr("Cinematic", "电影")};
+    return choice_row(tr("NR style", "NR 风格"), tr("Select the model's rendering style for this pass.", "选择这一遍的渲染风格。"),
+                      &style, styles, 3, false, "style");
+}
+
+bool look_rows(float& tone, float& structure, int& skin)
+{
+    bool changed = slider_row(tr("NR local tone", "NR 局部色调"),
+                              tr("Adjust local lighting and contrast.", "调整局部光照和对比度。"), "##tone", &tone);
+    if (slider_row(tr("NR structure", "NR 结构"), tr("Adjust how much the model changes shapes and details.",
+                                                    "调整模型对形状与细节的改动程度。"), "##structure", &structure))
+        changed = true;
+    const char* tip = tr("Lower this value to reduce changes to faces. 100 uses the standard treatment.",
+                         "调低可减少对人物面部的改动。100 为标准处理。");
+    row_label(tr("NR Skin", "NR 皮肤"), tip);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::SliderInt("##skin", &skin, 0, 100, "%d", ImGuiSliderFlags_AlwaysClamp)) changed = true;
+    tip_for_item(tip);
+    return changed;
+}
+
+bool pass_count_row(int& passes)
+{
+    const char* tip = tr("Run the model 1 to 4 times on the same frame. Each pass uses the previous result and adds GPU time.",
+                         "同一帧连续推理 1–4 遍。每遍使用上一遍的结果，增加遍数会增加 GPU 耗时。");
+    row_label(tr("NR Passes", "NR 多遍处理"), tip);
+    const float side = ImGui::GetFrameHeight(), gap = em(0.35f);
+    const int previous = passes;
+    ImGui::BeginDisabled(passes <= 1);
+    if (ImGui::Button("-##less", ImVec2(side, side))) --passes;
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, gap);
+    ImGui::SetNextItemWidth(-side - gap - 1.0f);
+    ImGui::SliderInt("##passes", &passes, 1, 4, "%d", ImGuiSliderFlags_AlwaysClamp);
+    tip_for_item(tip);
+    ImGui::SameLine(0.0f, gap);
+    ImGui::BeginDisabled(passes >= 4);
+    if (ImGui::Button("+##more", ImVec2(side, side))) ++passes;
+    ImGui::EndDisabled();
+    return previous != passes;
+}
+
+bool extra_pass_rows(NrSettings& s)
+{
+    bool changed = false;
+    for (int n = 2; n <= s.passes; ++n) {
+        NrPassSettings& p = s.extra[n - 2];
+        ImGui::PushID(n);
+        char title[96];
+        const char* follow = tr("Same as Pass 1", "跟随第 1 遍");
+        std::snprintf(title, sizeof(title), tr("Pass %d   /   %s###pass", "第 %d 遍   /   %s###pass"), n,
+                      p.follow ? follow : tr("Custom", "单独设置"));
+        ImGui::SetNextItemOpen(!p.follow, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader(title, ImGuiTreeNodeFlags_None)) {
+            if (ImGui::Checkbox(tr("Same as Pass 1###follow", "跟随第 1 遍###follow"), &p.follow)) {
+                if (!p.follow && !p.customized) {
+                    p.style = s.style;
+                    p.tone = s.tone;
+                    p.structure = s.structure;
+                    p.skin = s.skin;
+                    p.customized = true;
+                }
+                changed = true;
+            }
+            tip_for_item(tr("Turn this off to edit this pass. Your custom settings are kept while following Pass 1.",
+                            "取消跟随后可单独编辑这一遍。重新跟随第 1 遍时，原有的自定义设置仍会保留。"));
+            // Display the live values of pass 1 without overwriting the saved custom look.
+            ImGui::BeginDisabled(p.follow);
+            if (style_row(p.follow ? s.style : p.style)) changed = true;
+            if (look_rows(p.follow ? s.tone : p.tone, p.follow ? s.structure : p.structure, p.follow ? s.skin : p.skin))
+                changed = true;
+            ImGui::EndDisabled();
+        }
+        ImGui::PopID();
+    }
     return changed;
 }
 
@@ -731,6 +877,7 @@ bool draw_header(const NrStatus& status, NrSettings& s)
                                api_name(g_other_api));
         break;
     case NR_ENGINE_FAILED:
+        ImGui::TextWrapped("%s", tr("Could not load the model or start the NR engine.", "无法加载模型或启动 NR 引擎。"));
         ImGui::TextWrapped("%s", status.message.c_str());
         if (!file_exists(g_pack_path))
             ImGui::TextWrapped("%s", tr("Put the model pack vdlss_small.pack next to volta-dlss5.addon64 (or correct PackPath in ReShade.ini). "
@@ -747,9 +894,14 @@ bool draw_header(const NrStatus& status, NrSettings& s)
         if (status.color_space == NR_COLOR_OTHER)
             ImGui::TextWrapped("%s", tr("This kind of HDR output (HLG) is not supported: HDR10 and scRGB are.",
                                         "不支持这种 HDR 输出（HLG），目前支持的是 HDR10 和 scRGB。"));
-        else ImGui::TextWrapped("%s", status.message.c_str());
+        else {
+            ImGui::TextWrapped("%s", tr("NR cannot process the current game output.", "NR 无法处理游戏当前的画面输出。"));
+            ImGui::TextWrapped("%s", status.message.c_str());
+        }
         break;
     case NR_BRIDGE_FAILED:
+        ImGui::TextWrapped("%s", tr("NR stopped while processing the frame. Check the details below and retry.",
+                                    "处理画面时 NR 已停止。请查看下方详情后重试。"));
         ImGui::TextWrapped("%s", status.message.c_str());
         break;
     case NR_STANDBY:
@@ -781,11 +933,8 @@ double displayed_ms(const NrStatus& status)
 
 void draw_panel(reshade::api::effect_runtime* runtime)
 {
+    refresh_language();
     const ULONGLONG tick = GetTickCount64();
-    if (tick - g_language_tick >= 1000) {       // ReShade's language can be changed in its settings
-        g_language_tick = tick;
-        detect_language();
-    }
     ImGui::SetWindowSize(ImVec2(em(36.0f), em(34.0f)), ImGuiCond_FirstUseEver);     // where an older layout leaves it floating
 
     const NrStatus status = g_session.status();
@@ -812,7 +961,8 @@ void draw_panel(reshade::api::effect_runtime* runtime)
         ImGui::Text("NR %.1f ms", displayed_ms(status));
         ImGui::SameLine(em(9.0f), -1.0f);
         const char* where = status.stage == NR_PRE ? tr("Before upscale", "超分前") :
-                            status.stage == NR_POST ? tr("After upscale", "超分后") : place_text(place);
+                            status.stage == NR_POST ? tr("After upscale", "超分后") :
+                            s.position == NR_AUTOPOS ? tr("Present before effects", "Present · 滤镜前") : place_text(place);
         ImGui::TextDisabled("%.0f fps  %dx%d  %s", status.fps, status.work_width, status.work_height, where);
     } else if (status.state == NR_ACTIVE) {
         ImGui::TextDisabled("%s", tr("Waiting for first NR frame", "等待首帧 NR"));
@@ -825,13 +975,11 @@ void draw_panel(reshade::api::effect_runtime* runtime)
                        &s.view, views, 3))
             changed = true;
     }
-    if (slider_row(tr("NR strength", "NR 强度"), tr("How much of the network's result is blended into the game's picture.", "网络输出混入游戏画面的比例。"),
+    if (slider_row(tr("NR strength", "NR 强度"), tr("Blend the final result with the original picture after all passes.",
+                                                   "所有遍数处理完毕后，调整最终结果与游戏原画面的混合比例。"),
                    "##intensity", &s.intensity))
         changed = true;
-    {
-        const char* const styles[] = {tr("Standard", "标准"), tr("Natural", "自然"), tr("Cinematic", "电影")};
-        if (choice_row(tr("NR style", "NR 风格"), nullptr, &s.style, styles, 3)) changed = true;
-    }
+    if (style_row(s.style)) changed = true;
     {
         // processing resolution: one of the pack's that fit into the back buffer, or the largest of those
         char preview[48];
@@ -895,8 +1043,8 @@ void draw_panel(reshade::api::effect_runtime* runtime)
             tr("Present at marker", "Present · 自定义位置"), tr("Before upscale", "超分前"), tr("After upscale", "超分后"), tr("Auto", "自动")};
         if (s.route == NR_PRESENT && g_position > NR_MARKER) g_position = NR_BEFORE_FX;
         if (choice_row(tr("NR position", "NR 执行位置"),
-                       tr("Auto needs continuous motion and depth for the upscaled scene. Otherwise it uses Present before effects. Drag VoltaDLSS5 between filters for custom order.",
-                          "自动模式在运动和深度连续可用时选择超分后，否则用 Present 滤镜前。自定义时拖动滤镜列表中的 VoltaDLSS5。"),
+                       tr("Auto starts after upscaling once motion and depth are stable. If depth drops out, motion keeps NR on the scene. Drag VoltaDLSS5 between filters for custom order.",
+                          "自动模式在运动和深度稳定后选择超分后。仅深度中断时，仍用运动矢量保持超分后处理。自定义时拖动滤镜列表中的 VoltaDLSS5。"),
                        &g_position, positions, s.route == NR_PRESENT ? 3 : 6, true)) changed = true;
         s.position = g_position;
         if (status.state == NR_ACTIVE) {
@@ -906,7 +1054,8 @@ void draw_panel(reshade::api::effect_runtime* runtime)
             else
                 ImGui::TextDisabled("%s  %s     %s  %s", status.bound_input ? tr("OptiScaler input", "OptiScaler 配置输入") :
                                     tr("Detected input", "检测到的游戏输入"), status.route ? NrScheduler::name(status.route) : unknown,
-                                    tr("Backend", "超分后端"), status.backend ? NrScheduler::name(status.backend) : unknown);
+                                    tr("Backend", "超分后端"), status.backend == NR_NATIVE ? tr("Native 1:1", "原生 1:1") :
+                                    status.backend ? NrScheduler::name(status.backend) : unknown);
             if (running && s.route != NR_PRESENT && status.render_w && status.output_w)
                 ImGui::TextDisabled(tr("Upscale  %ux%u -> %ux%u", "超分  %ux%u -> %ux%u"),
                                     status.render_w, status.render_h, status.output_w, status.output_h);
@@ -916,6 +1065,8 @@ void draw_panel(reshade::api::effect_runtime* runtime)
             // rendered frames and remove it on intervening generated frames.
             if (!running)
                 ImGui::TextDisabled("%s", tr("Showing the original frame", "显示原始画面"));
+            else if (status.route_reason == "projected")
+                ImGui::TextDisabled("%s", tr("Scene already processed. Skipping Present.", "场景已处理，本帧跳过 Present。"));
             else if (status.paused && s.route >= NR_DLSS && s.route <= NR_XESS && status.route && status.route != s.route) {
                 ImGui::TextColored(kYellow, tr("Locked to %s. Game uses %s. Select Auto.",
                                               "已锁定 %s，游戏使用 %s。可选自动检测。"),
@@ -939,7 +1090,17 @@ void draw_panel(reshade::api::effect_runtime* runtime)
                     ImGui::TextColored(kYellow, "%s", tr("Scene  -1 frame  |  Motion, no depth", "场景增量延迟一帧  |  运动对齐，无深度保护"));
             }
             else if (status.route_reason == "no_depth")
-                ImGui::TextDisabled("%s", tr("Same-frame Present (no usable depth)", "深度不可用，使用同帧 Present"));
+                ImGui::TextDisabled("%s", status.motion ?
+                    tr("Present with motion vectors. No usable depth.", "深度不可用，Present 继续使用运动矢量。") :
+                    tr("Same-frame Present (no usable depth)", "深度不可用，使用同帧 Present"));
+            else if (status.route_reason == "no_motion")
+                ImGui::TextDisabled("%s", tr("Present until motion vectors are stable", "运动矢量尚未稳定，使用 Present"));
+            else if (status.route_reason == "no_scene")
+                ImGui::TextDisabled("%s", tr("Present (upscaled scene unavailable)", "超分后场景不可用，使用 Present"));
+            else if (status.route_reason == "reset")
+                ImGui::TextDisabled("%s", tr("Present (upscaler reset history)", "超分器已重置历史，使用 Present"));
+            else if (status.route_reason == "warming")
+                ImGui::TextDisabled("%s", tr("Present until the scene input is stable", "等待场景输入稳定，暂用 Present"));
             else
                 ImGui::TextDisabled("%s", s.position == NR_AUTOPOS ?
                     tr("Universal Present (no continuous scene input)", "当前使用 Universal Present，未获得连续可用的场景输入。") :
@@ -1016,8 +1177,21 @@ void draw_panel(reshade::api::effect_runtime* runtime)
                 ImGui::TextDisabled("%s", tr("No motion vectors detected. Using zero motion.", "未检测到运动矢量，按零运动处理。"));
         }
     }
-    if (slider_row(tr("NR local tone", "NR 局部色调"), nullptr, "##tone", &s.tone)) changed = true;
-    if (slider_row(tr("NR structure", "NR 结构"), nullptr, "##structure", &s.structure)) changed = true;
+    if (look_rows(s.tone, s.structure, s.skin)) changed = true;
+    if (pass_count_row(s.passes)) changed = true;
+    if (slider_row(tr("Multi-Pass Delta", "多遍增量"),
+                   tr("Repeat the changes from the last pass without running the model again. Works with one pass too.",
+                      "额外叠加最后一遍的改动，不增加推理次数。只处理一遍时也可用。"),
+                   "##delta-passes", &s.delta_passes, 3.0f, s.delta_passes == 0.0f ? tr("Off", "关闭") : "%.2f"))
+        changed = true;
+    if (extra_pass_rows(s)) changed = true;
+
+    ImGui::SeparatorText(tr("Fine-tune", "精细调整"));
+    if (slider_row(tr("Edit Strength", "编辑强度"),
+                   tr("Scale the brightness and color changes after each pass. 0 removes the changes, 1 keeps them and 2 doubles them.",
+                      "调整每遍推理后的明暗和色彩变化。0 去掉变化，1 保留原效果，2 将变化幅度加倍。"),
+                   "##edit-strength", &s.edit_strength, 2.0f))
+        changed = true;
     if (status.color_space == NR_COLOR_HDR10 || status.color_space == NR_COLOR_SCRGB) {
         // Keep the same layout across resets, route changes and bypass. Only
         // the Present path uses the display's paper white.
@@ -1051,7 +1225,7 @@ void draw_panel(reshade::api::effect_runtime* runtime)
     ImGui::SeparatorText(tr("Diagnostics", "诊断"));
     if (ImGui::Checkbox(tr("Statistics on screen  (Ctrl+Alt+F7)", "屏幕上显示性能统计  (Ctrl+Alt+F7)"), &g_show_stats)) changed = true;
     if (ImGui::Button(tr("Dump a frame  (Ctrl+Alt+F6)", "导出诊断帧  (Ctrl+Alt+F6)"), ImVec2(0.0f, 0.0f))) g_session.request_dump(g_dump_dir);
-    ImGui::SameLine(0.0f, em(1.0f));
+    if (ImGui::GetWindowWidth() >= em(32.0f)) ImGui::SameLine(0.0f, em(1.0f));
     if (ImGui::Button(tr("Restore defaults", "恢复默认设置"), ImVec2(0.0f, 0.0f))) {
         const NrSettings defaults;
         s.view = defaults.view;
@@ -1059,6 +1233,11 @@ void draw_panel(reshade::api::effect_runtime* runtime)
         s.tone = defaults.tone;
         s.structure = defaults.structure;
         s.style = defaults.style;
+        s.skin = defaults.skin;
+        s.passes = defaults.passes;
+        s.edit_strength = defaults.edit_strength;
+        s.delta_passes = defaults.delta_passes;
+        for (auto& p : s.extra) p = NrPassSettings{};
         s.width = s.height = 0;
         s.reuse = defaults.reuse;
         s.temporal = defaults.temporal;
@@ -1083,6 +1262,7 @@ void draw_panel(reshade::api::effect_runtime* runtime)
 // The entry in the list of ReShade's Add-ons tab (collapsed until the user opens it): the state and the switch.
 void draw_addon_entry(reshade::api::effect_runtime*)
 {
+    refresh_language();
     const NrStatus status = g_session.status();
     NrSettings s = g_session.settings();
     if (draw_header(status, s)) {
@@ -1096,6 +1276,7 @@ void draw_addon_entry(reshade::api::effect_runtime*)
 void on_overlay([[maybe_unused]] reshade::api::effect_runtime* runtime)
 {
     if (!g_show_stats) return;
+    refresh_language();
     const NrStatus status = g_session.status();
     const NrSettings s = g_session.settings();
     ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always, ImVec2(0.0f, 0.0f));
@@ -1113,15 +1294,18 @@ void on_overlay([[maybe_unused]] reshade::api::effect_runtime* runtime)
 #endif
     if (visible) {
         if (status.paused) {
-            ImGui::Text("NR paused  %.0f fps", status.fps);
+            ImGui::Text(tr("NR paused  %.0f fps", "NR 已暂停  %.0f fps"), status.fps);
         } else if (status.state == NR_ACTIVE && s.enabled && s.view != NR_VIEW_ORIGINAL && status.work_width) {
-            char cadence[16] = "";
-            if (status.scene_applied) std::snprintf(cadence, sizeof(cadence), "  delta -1f");
+            char cadence[32] = "";
+            if (status.scene_applied) std::snprintf(cadence, sizeof(cadence), "%s", tr("  delta -1f", "  增量延迟 1 帧"));
             else if (s.reuse > 0) std::snprintf(cadence, sizeof(cadence), "  (1/%d)", s.reuse + 1);
             ImGui::Text("DLSS 5  %dx%d  %.0f fps  %.1f ms%s%s", status.work_width, status.work_height, status.fps, displayed_ms(status), cadence,
-                        s.view == NR_VIEW_SPLIT ? "  SPLIT" : "");
+                        s.view == NR_VIEW_SPLIT ? tr("  SPLIT", "  分屏") : "");
+            if (s.passes > 1 || s.skin != 100 || s.delta_passes > 0.0f || s.edit_strength != 1.0f)
+                ImGui::Text(tr("Passes %d  |  Delta +%.2f  |  Edit %.2f  |  Skin %d", "%d 遍  |  增量 +%.2f  |  编辑 %.2f  |  皮肤 %d"),
+                            s.passes, s.delta_passes, s.edit_strength, s.skin);
         } else if (status.state == NR_ACTIVE) {
-            ImGui::Text("DLSS 5 OFF  %.0f fps", status.fps);
+            ImGui::Text(tr("DLSS 5 OFF  %.0f fps", "DLSS 5 已关闭  %.0f fps"), status.fps);
         } else {
             ImGui::Text("DLSS 5: %s", state_text(status, s.enabled));
         }

@@ -6,7 +6,7 @@ Targets: vdcli (runtime harness), voltanr (capture overlay host), fakegame / fak
 for a game), voltanr_hook (the DLL that runs inside the game), dlss5 (the loader that injects it), addon (the
 ReShade add-on volta-dlss5.addon64, with VoltaDLSS5.fx copied next to it), addon_capture (a second add-on that
 test_addon.py uses to see the presented frames), volta_fsr (OptiScaler FFX provider), volta_native_ffx,
-volta_ngx, volta_xess, volta_fsr2, volta_fsr3 (DX12 adapters), model_tool, test_scene_apply, test_fsr_backend
+volta_ngx, volta_xess, volta_native_xess, volta_fsr2, volta_fsr3 (DX12 adapters), model_tool, test_scene_apply, test_fsr_backend
 (stub for test_fsr.py). The two add-ons need the ReShade and Dear ImGui headers in
 tools/reshade-sdk (fetch_reshade_sdk.py).
 """
@@ -34,6 +34,7 @@ TARGETS = {
     "test_nr_scheduler": {"sources": [SRC / "test_nr_scheduler.cpp", SRC / "nr_scheduler.cpp", SRC / "scene_apply.cpp"],
                           "libs": ["-ld3d12", "-ldxgi"], "flags": ["-mconsole"]},
     "test_temporal_stability": {"sources": [SRC / "test_temporal_stability.cpp", *RUNTIME], "libs": [], "flags": ["-mconsole"]},
+    "test_nr_look": {"sources": [SRC / "test_nr_look.cpp", *RUNTIME], "libs": [], "flags": ["-mconsole"]},
     "model_tool": {"sources": [SRC / "model_tool.cpp"], "libs": ["-lbcrypt"], "flags": ["-mconsole"]},
     "test_scene_apply": {"sources": [SRC / "test_scene_apply.cpp", SRC / "scene_apply.cpp"],
                          "libs": ["-ld3d12", "-ldxgi"], "flags": ["-mconsole"]},
@@ -55,6 +56,9 @@ TARGETS = {
                   "flags": ["-shared", "-Wl,--exclude-all-symbols"], "output": "volta_fsr.dll"},
     "volta_xess_provider": {"sources": [SRC / "volta_xess.cpp"], "libs": [],
                             "flags": ["-DVOLTA_XESS_PROVIDER", "-shared", "-Wl,--exclude-all-symbols"], "output": "volta_xess_provider.dll"},
+    "volta_native_xess": {"sources": [SRC / "volta_xess.cpp", SRC / "volta_native_xess.cpp", SRC / "volta_native_xess.def"],
+                          "libs": [], "flags": ["-DVOLTA_NATIVE_XESS", "-shared", "-Wl,--exclude-all-symbols"],
+                          "output": "volta_native_xess.dll"},
     "volta_native_ffx": {"sources": [SRC / "volta_fsr.cpp"], "libs": [],
                          "flags": ["-DVOLTA_NATIVE_FFX", "-shared", "-Wl,--exclude-all-symbols"], "output": "volta_native_ffx.dll"},
     "test_fsr_backend": {"sources": [SRC / "test_fsr_backend.cpp"], "libs": [],
@@ -72,6 +76,21 @@ for adapter in ("volta_xess", "volta_ngx", "volta_fsr2", "volta_fsr3"):
                         "flags": ["-shared", "-Wl,--exclude-all-symbols"], "output": f"{adapter}.dll"}
 
 
+def embed_look_kernel() -> None:
+    """Ship the new frame kernels inside the add-on, independent of the user's pack version."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from vdlss.build import build as build_cuda
+
+    cubin, _ = build_cuda("frame", {"NR_LOOK": 1}, verbose=False)
+    data = cubin.read_bytes()
+    header = OUT / "nr_look_cubin.h"
+    lines = ["alignas(16) static constexpr unsigned char kNrLookCubin[] = {"]
+    for start in range(0, len(data), 24):
+        lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[start:start + 24]) + ",")
+    header.write_text("\n".join([*lines, "};", ""]), encoding="ascii")
+
+
 def build(name: str) -> None:
     target = TARGETS[name]
     if not all(Path(s).exists() for s in target["sources"]):
@@ -83,7 +102,11 @@ def build(name: str) -> None:
         return
     OUT.mkdir(parents=True, exist_ok=True)
     output = OUT / target.get("output", f"{name}.exe")
-    command = [str(CXX), *COMMON, *target["flags"], "-o", str(output), *(str(s) for s in target["sources"]), *target["libs"]]
+    flags = list(target["flags"])
+    if name in ("addon", "addon_trace", "test_nr_look"):
+        embed_look_kernel()
+        flags.extend(["-DVD_NR_LOOK", "-I", str(OUT)])
+    command = [str(CXX), *COMMON, *flags, "-o", str(output), *(str(s) for s in target["sources"]), *target["libs"]]
     result = subprocess.run(command, capture_output=True, text=True)
     text = (result.stdout + result.stderr).strip()
     if text:

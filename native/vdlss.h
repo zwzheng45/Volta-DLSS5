@@ -38,6 +38,20 @@ VD_API int vd_select(VdEngine* engine, int width, int height);
 // Per-frame controls: style, tone, structure, intensity, blend_scale; fixed_noise (0/1).
 VD_API int vd_set_param(VdEngine* engine, const char* name, float value);
 
+#ifdef VD_NR_LOOK
+// Resolved settings: the caller expands "follow pass 1" before submitting.
+enum { VD_MAX_PASSES = 4 };
+typedef struct VdLookPass {
+    float style, tone, structure, skin;   // encoded style (index / 128), other controls in [0,1]
+} VdLookPass;
+typedef struct VdLook {
+    int count;
+    float edit_strength, delta_passes;
+    VdLookPass passes[VD_MAX_PASSES];
+} VdLook;
+VD_API int vd_set_look(VdEngine* engine, const VdLook* look);
+#endif
+
 // Page-locked staging memory of the selected plan: BGRA8 rows of width*4 bytes for input and output,
 // two floats per pixel (normalised history-UV offsets) for motion.
 // Both are double-buffered: vd_input() is the buffer the next vd_submit() will upload (it may be filled while

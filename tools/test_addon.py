@@ -1,7 +1,7 @@
 """End-to-end verification of the ReShade add-on (volta-dlss5.addon64) against a D3D11 or D3D12 stand-in game
 (fakegame11.exe or fakegame12.exe without --inline), with ReShade loaded as dxgi.dll next to it.
 
-    python test_addon.py [--api 11|12] [--no-hotkeys] [--reshade ReShade64.dll] [pack]
+    python test_addon.py [--api 11|12] [--no-hotkeys] [--reshade ReShade64.dll] [--look-only] [pack]
     python test_addon.py --screenshots <folder> [pack]      pictures of the panel and of the statistics, to look at
 
 Needs the 64-bit DLL of ReShade 6.8.0 or later *with full add-on support* (the standard build does not load
@@ -36,6 +36,8 @@ Checks:
  17. Position=1, and ReShade's effects are switched off while the game runs: every frame is processed, also the
      one that waited for effects which did not come.
  18. Position=1 with HDR10 output.
+ 19. NR appearance: stock pack, edit strength, two passes with an extra fraction of the last change,
+     independent skin controls, reuse of a four-pass result and HDR split views. Use --look-only to run just these cases.
 
 The cases that process frames dump one and verify it pixel-for-pixel via check_shared_dump + vdcli. Cases 3-5, 8,
 9, 11 and 14-17 also look at the frame that ReShade presents, through a second add-on (volta-test-capture.addon64):
@@ -63,7 +65,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_shared_dump  # noqa: E402
-from test_hook import HOOK_DLL, LOADER, inspect_pe, verify_dump, wait_for_fakegame_exit  # noqa: E402
+from test_hook import HOOK_DLL, LOADER, VDCLI, inspect_pe, verify_dump, wait_for_fakegame_exit  # noqa: E402
 from test_image import game_image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -373,7 +375,138 @@ def conclude(run: Run) -> bool:
     return run.ok
 
 
-def screenshots(pack: Path, out: Path, run_game) -> None:
+def read_delta(path: Path) -> np.ndarray:
+    """Signed channel values, in steps of 1/511."""
+    return check_shared_dump.decode(np.fromfile(path, dtype=np.uint32), 2)[0] - 512
+
+
+def read_bgra(path: Path) -> np.ndarray:
+    return check_shared_dump.decode(np.fromfile(path, dtype=np.uint32), 0)[0] / 255.0
+
+
+def verify_half_edit(run: Run, reference: Path) -> None:
+    """Half a change in stops is the geometric mean of the two linear intensities."""
+    original = read_bgra(run.dump / "work.bgra")
+    unedited = original + read_delta(reference) / 511.0
+    actual = read_delta(run.dump / "delta.r10")
+    # Stay clear of the black floor. The reference has already been rounded once to R10.
+    valid = (original > 0.02) & (unedited > 0.02)
+    if not run.check(bool(valid.any()), f"{int(valid.sum())} channels above black", "no usable channels for the edit test"):
+        return
+    src, dst = original[valid], unedited[valid]
+    light = check_shared_dump.srgb_decode(src)
+
+    def midpoint(bound: float) -> np.ndarray:
+        target = check_shared_dump.srgb_decode(np.clip(dst + bound / 511.0, 0.0, 1.0))
+        return (check_shared_dump.srgb_encode(np.sqrt(light * target)) - src) * 511.0
+
+    error = np.maximum(midpoint(-0.5) - actual[valid], actual[valid] - midpoint(0.5))
+    run.check(float(error.max()) <= 0.51, "half edit matches the geometric mean within R10 rounding",
+              f"half edit exceeds the predicted interval by up to {error.max():.3f} R10 steps")
+
+
+def verify_two_passes(run: Run, pack: Path, extra: float, intensity: float) -> None:
+    """Replay the two inferences separately through the ordinary single-pass command-line path."""
+    work = run.dump / "work.bgra"
+    first, second = run.dump / "pass1.bgra", run.dump / "pass2.r10"
+    ww, wh = (run.dump / "meta.txt").read_text().split()[4:6]
+    for src, dst, mode in ((work, first, "1"), (first, second, "0")):
+        res = subprocess.run([str(VDCLI), str(pack), ww, wh, str(src), str(dst), "0", mode, "1"],
+                             capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            run.fail(f"vdcli failed for {dst.name}: {res.stdout + res.stderr}")
+            return
+    # Only the last change is amplified. The overall blend applies once, against the untouched input.
+    final = np.clip(read_bgra(first) + (1.0 + extra) * read_delta(second) / 511.0, 0.0, 1.0)
+    expected = (final - read_bgra(work)) * intensity * 511.0
+    error = np.abs(expected - read_delta(run.dump / "delta.r10"))
+    bound = 0.5 * (1.0 + extra) * intensity + 0.51  # rounding the vdcli delta, then rounding the final delta
+    run.check(float(error.max()) <= bound, f"two vdcli passes + {extra:g} of the last change: max {error.max():.3f} R10 steps",
+              f"two-pass error {error.max():.3f} R10 steps exceeds the rounding bound of {bound:.3f}")
+
+
+def look_cases(pack: Path, run_game) -> list[tuple[str, bool | None]]:
+    results = []
+    game = [str(IMAGE), "1920", "1080", "--adapter", "nvidia", "--seconds", "3", "--format", "bgra8",
+            "--window", "1280x720", "--fps", "60", "--teardown"]
+
+    def test(case: str, label: str, **settings) -> Run:
+        print(f"\n=== Case {case}: {label} ===")
+        args = [*game, "--speed", "1200" if settings.get("Reuse") else "0"]
+        run = run_game(f"case{case}", pack, {"Width": 640, "Height": 360, **settings}, args)
+        run.expect_processing()
+        if not (run.dump / "meta.txt").is_file():
+            run.fail("no frame dump")
+        elif settings.get("Reuse"):
+            verify_reused_frame(run)
+        elif not settings:
+            run.ok &= verify_dump(run.dump, pack, 640, 360)
+        elif settings.get("EditStrength") != 0:
+            run.ok &= check_shared_dump.check(run.dump)
+        return run
+
+    stock = test("19a", "existing configuration, default single pass")
+    results.append(("Case 19a", stock.ok))
+
+    off = test("19b", "zero edit strength even with two passes and maximum extra change", EditStrength=0, Passes=2, DeltaPasses=3)
+    if off.ok:
+        same = np.array_equal(dump_words(off.dump, "source.raw"), dump_words(off.dump, "result.raw"))
+        off.check(same and not read_delta(off.dump / "delta.r10").any(),
+                  "zero edit gives a neutral delta and a bit-exact frame", "zero edit changed the frame or left a nonzero delta")
+    results.append(("Case 19b", off.ok))
+
+    half = test("19c", "half the edit in stops", EditStrength=0.5)
+    if half.ok and stock.ok:
+        compare_frames(half, dump_words(half.dump, "source.raw"), dump_words(stock.dump, "source.raw"), "same still picture")
+        verify_half_edit(half, stock.dump / "reference.r10")
+    results.append(("Case 19c", half.ok and stock.ok))
+
+    # A saved skin override must be ignored while following pass 1. Change just that flag in the next run.
+    two = dict(Passes=2, DeltaPasses=0.5, Intensity=0.75, Pass2Skin=0, Pass2Customized=1)
+    follow = test("19d", "follow pass 1 with a saved override", Pass2FollowPass1=1, **two)
+    if follow.ok:
+        verify_two_passes(follow, pack, two["DeltaPasses"], two["Intensity"])
+    results.append(("Case 19d", follow.ok))
+
+    custom = test("19e", "independent skin on pass 2", Pass2FollowPass1=0, **two)
+    if custom.ok and follow.ok:
+        compare_frames(custom, dump_words(custom.dump, "source.raw"), dump_words(follow.dump, "source.raw"), "same still picture")
+        changed = int(np.count_nonzero(read_delta(custom.dump / "delta.r10") - read_delta(follow.dump / "delta.r10")))
+        custom.check(changed > 0, f"independent skin changed {changed} channels", "pass 2 ignored the independent skin setting")
+    results.append(("Case 19e", custom.ok and follow.ok))
+
+    reuse = test("19f", "four passes with independent settings, reusing the final delta on a moving frame",
+                 Passes=4, Skin=80, EditStrength=1.25, DeltaPasses=0.5, Reuse=1, DumpFrame=5,
+                 Pass2FollowPass1=0, Pass2Style=2, Pass2Tone=0.6, Pass2Structure=0.8, Pass2Skin=30,
+                 Pass3FollowPass1=1, Pass4FollowPass1=0, Pass4Style=1, Pass4Skin=60)
+    results.append(("Case 19f", reuse.ok))
+
+    for case, label, fmt, transfer in (("19g", "scRGB", "rgba16f", check_shared_dump.SCRGB),
+                                        ("19h", "HDR10", "rgb10", check_shared_dump.PQ)):
+        print(f"\n=== Case {case}: {label} split view with custom passes and history ===")
+        settings = dict(Width=640, Height=360, Temporal=1, View=2, Passes=2, Skin=75, EditStrength=0.8,
+                        DeltaPasses=1, Pass2FollowPass1=0, Pass2Style=1, Pass2Skin=25, HdrWhite=300)
+        hdr = [str(IMAGE), "1920", "1080", "--adapter", "nvidia", "--seconds", "3", "--format", fmt,
+               "--window", "1280x720", "--fps", "60", "--paper-white", "300", "--teardown"]
+        if transfer == check_shared_dump.PQ:
+            hdr.append("--hdr")
+        run = run_game("case" + case, pack, settings, hdr)
+        if transfer == check_shared_dump.PQ and "does not take the HDR10 colour space" in run.output:
+            print("  SKIP  this display setup does not accept an HDR10 swap chain")
+            results.append(("Case " + case, None))
+            continue
+        run.expect_processing()
+        if (run.dump / "meta.txt").is_file():
+            meta = [int(v) for v in (run.dump / "meta.txt").read_text().split()]
+            run.check(meta[6:9] == [640, transfer, 300000], "split view and HDR settings", f"unexpected metadata {meta}")
+            run.ok &= check_shared_dump.check(run.dump)
+        else:
+            run.fail("no HDR dump")
+        results.append(("Case " + case, run.ok))
+    return results
+
+
+def screenshots(pack: Path, out: Path, run_game, *, look_only: bool = False) -> None:
     from PIL import Image
 
     out.mkdir(parents=True, exist_ok=True)
@@ -395,22 +528,36 @@ def screenshots(pack: Path, out: Path, run_game) -> None:
     if ORIGINAL_GAME11.is_file():
         shots.append(("panel-d3d11", {}, dict(overlay=True, language="", reshade_language="zh-CN", program=ORIGINAL_GAME11),
                       [str(IMAGE), "1920", "1080", "--adapter", "nvidia", "--seconds", "7", "--window", "1920x1080"]))
+    if look_only:
+        shots = []
+    look = dict(Width=960, Height=540, Temporal=2, Passes=4, Skin=100, EditStrength=1.25, DeltaPasses=0.5,
+                Pass2FollowPass1=0, Pass2Style=2, Pass2Tone=0.6, Pass2Structure=0.8, Pass2Skin=30,
+                Pass4FollowPass1=0, Pass4Style=1, Pass4Tone=0.75, Pass4Structure=0.9, Pass4Skin=60)
+    for locale in ("en-US", "zh-CN"):
+        shots.append((f"panel-look-{locale[:2]}", look, dict(overlay=True, language="", reshade_language=locale), game))
+    failed = []
     for name, settings, staging, args in shots:
         print(f"\n=== {name} ===")
         run = run_game(f"shot-{name}", None if name == "panel-no-pack" else pack, settings, args, capture=(5.5,), **staging)
         frame = captured(run)
+        if not run.ok:
+            failed.append(name)
         if frame is None:
             continue
         image = Image.frombuffer("RGBA", (frame.shape[1], frame.shape[0]), np.ascontiguousarray(frame).tobytes(), "raw", "BGRA", 0, 1).convert("RGB")
         image.save(out / f"{name}.png")
-        image.crop((0, 0, min(image.width, 760), min(image.height, 900))).save(out / f"{name}-crop.png")
+        height = image.height if name.startswith("panel-look-") else min(image.height, 900)
+        image.crop((0, 0, min(image.width, 760), height)).save(out / f"{name}-crop.png")
         print(f"  wrote {out / (name + '.png')}")
+    if failed:
+        raise SystemExit(f"failed to capture: {', '.join(failed)}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the Volta DLSS 5 ReShade add-on tests.")
     parser.add_argument("--api", type=int, choices=(11, 12), default=12, help="Direct3D version (default: 12)")
     parser.add_argument("--no-hotkeys", action="store_true", help="skip tests that send real keyboard input")
+    parser.add_argument("--look-only", action="store_true", help="only run the NR appearance tests or take their English and Chinese screenshots")
     parser.add_argument("--screenshots", type=Path, metavar="DIR", help="save panel and statistics screenshots instead of running tests")
     parser.add_argument("--reshade", type=Path, default=RESHADE, metavar="DLL", help="path to ReShade64.dll with full add-on support")
     parser.add_argument("pack", nargs="?", type=Path, default=ROOT / "build" / "packs" / "vdlss_small.pack")
@@ -424,8 +571,10 @@ def main() -> None:
             raise SystemExit(f"missing {needed}")
     print(f"Direct3D {args.api} ({program.name}), working directory: {stage}")
     if args.screenshots:
-        screenshots(pack, args.screenshots, run_game)
+        screenshots(pack, args.screenshots, run_game, look_only=args.look_only)
         return
+    if args.look_only:
+        return report(look_cases(pack, run_game))
 
     results: list[tuple[str, bool | None]] = [("Case 0", check_pe_hygiene())]
     game = [str(IMAGE), "1920", "1080", "--adapter", "nvidia"]
@@ -722,6 +871,10 @@ def main() -> None:
                       f"network input vs the game's HDR10 frame inverted: only {same:.4f}% of the pixels identical")
         results.append(("Case 18", conclude(run) and bare.ok))
 
+    report(results + look_cases(pack, run_game))
+
+
+def report(results: list[tuple[str, bool | None]]) -> None:
     print()
     for name, ok in results:
         print(f"  {name:8s} {'passed' if ok else 'SKIPPED' if ok is None else 'FAILED'}")

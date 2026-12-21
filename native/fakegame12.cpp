@@ -619,7 +619,7 @@ int wmain(int argc, wchar_t** argv)
         list->SetGraphicsRoot32BitConstants(1, 8, params, 0);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
-        const bool intermittent_call = test_fsr.intermittent && frames % 2 == 1;
+        const bool intermittent_call = test_fsr.intermittent && (test_fsr.depth_gap || frames % 2 == 1);
         if (intermittent_call) {
             // The stub upscaler does no drawing. Supply real scene textures and a
             // valid output while keeping the same rendered picture on both frame types.

@@ -34,6 +34,13 @@ enum NrView { NR_VIEW_RESULT = 0, NR_VIEW_ORIGINAL = 1, NR_VIEW_SPLIT = 2 };
 // primaries), scRGB (linear, 1.0 = 80 nits), or something else that cannot be processed (HLG).
 enum NrColorSpace { NR_COLOR_SDR = 0, NR_COLOR_HDR10 = 1, NR_COLOR_SCRGB = 2, NR_COLOR_OTHER = 3 };
 
+struct NrPassSettings {
+    bool follow = true;
+    bool customized = false;        // retain a previous custom look while following pass 1
+    int style = 0, skin = 100;
+    float tone = 1.0f, structure = 1.0f;
+};
+
 struct NrSettings {
     int route = NR_AUTO, position = NR_AUTOPOS;
     bool enabled = true;
@@ -42,6 +49,10 @@ struct NrSettings {
     float tone = 1.0f;              // 0..1: local tone strength
     float structure = 1.0f;         // 0..1: local structure strength
     int style = 0;                  // 0 standard, 1 natural, 2 cinematic
+    int skin = 100, passes = 1;     // skin 0..100, real network passes 1..4
+    float edit_strength = 1.0f;     // 0..2, applied to each pass
+    float delta_passes = 0.0f;      // 0..3 extra copies of the final pass's change
+    NrPassSettings extra[3]{};      // passes 2..4
     int width = 0, height = 0;      // processing resolution; 0: the largest one that fits
     int max_height = 1080;          // upper bound of the automatic choice
     int reuse = 0;                  // frames that apply the last delta again after each network pass
@@ -160,7 +171,7 @@ private:
     static unsigned long __stdcall loader_entry(void* self);
     static void bridge_log(const char* message);
     void log(int level, const char* format, ...);
-    void apply_params();
+    bool apply_params();
     void fail_locked(NrState state, const std::string& message);
     void detach_locked();
     float white_for(IDXGISwapChain* swapchain, int transfer, unsigned long long now);
@@ -179,7 +190,6 @@ private:
     mutable SRWLOCK lock_ = SRWLOCK_INIT;       // everything below
     NrSettings settings_;
     bool params_dirty_ = true;
-    int applied_style_ = -1;
     NrStatus status_;
     NrInputTracker inputs_;
     bool standby_ = false;

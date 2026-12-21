@@ -155,7 +155,8 @@ struct Test {
         }
     }
 
-    ID3D12Resource* begin(ID3D12Resource* depth = nullptr, UINT width = 0, UINT height = 0, bool expect_pre = false)
+    ID3D12Resource* begin(ID3D12Resource* depth = nullptr, UINT width = 0, UINT height = 0, bool expect_pre = false,
+                         int route = NR_DLSS, int backend = NR_FSR)
     {
         reset_list();
         copy(output.Get(), 0);
@@ -163,8 +164,8 @@ struct Test {
         UpscaleFrame f{};
         f.list = list.Get();
         f.context = 42;
-        f.route = NR_DLSS;
-        f.backend = NR_FSR;
+        f.route = route;
+        f.backend = backend;
         f.color = output.Get(); // also a valid pre-upscale input for the stage-switch test
         f.output = output.Get();
         f.output_state = read_state;
@@ -331,8 +332,33 @@ struct Test {
         stencil->Unmap(0, nullptr);
         original->Unmap(0, nullptr);
         depth->Unmap(0, nullptr);
-        if (format == DXGI_FORMAT_R32G8X24_TYPELESS)
+        if (format == DXGI_FORMAT_R32G8X24_TYPELESS) {
             auto_overlap(image.Get(), active_w, active_h);
+            switch_input(image.Get(), active_w, active_h);
+        } else if (active_w != width) {
+            // Check actual output pixels as well as scheduler flags. Alternate the
+            // delta so replaying a stale correction across a gap cannot pass.
+            bool prior = true;
+            bool positive = true;
+            for (bool with_depth : {false, true, true, false, false, true, true}) {
+                if (with_depth) begin(image.Get(), active_w, active_h);
+                else begin();
+                end(positive ? base + 32 : base - 32);
+                auto current = consume(true, true);
+                require(current.depth_test == (prior && with_depth) &&
+                        bool(current.vectors.depth) == with_depth, "stale or missing depth after a gap");
+                positive = !positive;
+                finish(current, positive ? plus.Get() : minus.Get());
+                prior = with_depth;
+            }
+            // A different backend with the same context must still qualify from scratch.
+            begin(nullptr, 0, 0, false, NR_DLSS, NR_XESS); end(base);
+            auto switched = take(queue.Get());
+            require(switched.vectors.texture && !switched.scene && !switched.applied &&
+                    !switched.failed, "new backend inherited depthless scene eligibility");
+            finish(switched, nullptr);
+            std::puts("PASS: Auto keeps every projected pixel across depth gaps, resets on backend switch");
+        }
     }
 
     void run()
@@ -477,6 +503,28 @@ struct Test {
         auto recovered = consume(true, true);
         require(recovered.depth_test, "Auto recovered without depth rejection");
         finish(recovered, plus.Get());
+    }
+
+    void switch_input(ID3D12Resource* image, UINT w, UINT h)
+    {
+        // Keep the context address and all dimensions unchanged. Neither another game
+        // input nor a different backend for the same input may inherit the prior delta.
+        for (int route : {NR_XESS, NR_DLSS}) {
+            for (int i = 0; i < 4; ++i) {
+                begin(image, w, h, false, route, NR_XESS);
+                end(i == 3 ? base - 32 : base);
+                auto frame = consume(i >= 2, i == 3);
+                require(frame.route == route && frame.backend == NR_XESS, "wrong game input or backend");
+                finish(frame, i >= 2 ? minus.Get() : nullptr);
+            }
+        }
+        begin(image, w, h); end(base);
+        auto seed = consume(true, false);
+        require(seed.route == NR_DLSS && seed.backend == NR_FSR, "backend switch changed the DLSS input");
+        finish(seed, plus.Get());
+        begin(image, w, h); end(base + 32);
+        finish(consume(true, true), nullptr);
+        std::puts("PASS: Auto DLSS/FSR -> XeSS -> DLSS/XeSS -> DLSS/FSR without stale projections");
     }
 
     void disable()

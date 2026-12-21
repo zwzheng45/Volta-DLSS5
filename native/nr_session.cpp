@@ -159,19 +159,30 @@ void NrSession::detach_locked()
     attached_queue_ = nullptr;
 }
 
-void NrSession::apply_params()
+static VdLook resolve_look(const NrSettings& s)
 {
-    if (!params_dirty_ || !engine_) return;
-    params_dirty_ = false;
-    vd_set_param(engine_, "intensity", settings_.intensity);
-    vd_set_param(engine_, "tone", settings_.tone);
-    vd_set_param(engine_, "structure", settings_.structure);
-    vd_set_param(engine_, "style", float(settings_.style) / 128.0f);
-    vd_set_param(engine_, "fixed_noise", settings_.fixed_noise ? 1.0f : 0.0f);
-    if (applied_style_ != settings_.style) {        // the history was rendered in the other style
-        applied_style_ = settings_.style;
-        bridge_.request_reset();
+    const auto encode = [](const auto& pass) -> VdLookPass {
+        return {float(pass.style) / 128.0f, pass.tone, pass.structure, float(pass.skin) / 100.0f};
+    };
+    VdLook look{s.passes, s.edit_strength, s.delta_passes, {}};
+    look.passes[0] = encode(s);
+    for (int i = 1; i < s.passes && i < VD_MAX_PASSES; ++i) {
+        const NrPassSettings& pass = s.extra[i - 1];
+        look.passes[i] = pass.follow ? look.passes[0] : encode(pass);
     }
+    return look;
+}
+
+bool NrSession::apply_params()
+{
+    const VdLook look = resolve_look(settings_);
+    if (vd_set_look(engine_, &look) || vd_set_param(engine_, "intensity", settings_.intensity) ||
+        vd_set_param(engine_, "fixed_noise", settings_.fixed_noise ? 1.0f : 0.0f)) {
+        fail_locked(NR_BRIDGE_FAILED, vd_last_error());
+        return false;
+    }
+    params_dirty_ = false;
+    return true;
 }
 
 // The reference white of an HDR picture: the user's, or 203 nits - except for scRGB on a display that is not in HDR
@@ -324,7 +335,8 @@ void NrSession::process(const NrTarget& target, D3D12_RESOURCE_STATES state)
     for (size_t i = 0; i < bridge_.plans().size(); i++)
         if (bridge_.plans()[i].first == settings_.width && bridge_.plans()[i].second == settings_.height) choice = int(i);
     bridge_.set_plan_choice(choice);
-    apply_params();
+    const bool settings_changed = params_dirty_;
+    if (settings_changed && !apply_params()) return;
     status_.reset = false; // A skipped frame did not submit a history reset.
     status_.token = status_.delta_source = 0;
     status_.scene_depth = false;
@@ -364,8 +376,9 @@ void NrSession::process(const NrTarget& target, D3D12_RESOURCE_STATES state)
     options.transfer = space == NR_COLOR_HDR10 ? VD_TRANSFER_PQ : space == NR_COLOR_SCRGB ? VD_TRANSFER_SCRGB : VD_TRANSFER_SDR;
     if (options.transfer != VD_TRANSFER_SDR) options.white_nits = white_for(swapchain, options.transfer, now);
     status_.white_nits = options.white_nits;
-    options.mode = settings_.reuse > 0 && bridge_.frames() % static_cast<unsigned long long>(settings_.reuse + 1) != 0 ? VD_SHARED_REUSE
-                                                                                                                  : VD_SHARED_FULL;
+    // A slider change needs a new delta even in a reuse frame, but keeps the history.
+    options.mode = !settings_changed && settings_.reuse > 0 &&
+                   bridge_.frames() % static_cast<unsigned long long>(settings_.reuse + 1) != 0 ? VD_SHARED_REUSE : VD_SHARED_FULL;
 
     clear_bridge_message();
     bool processed;
@@ -393,8 +406,11 @@ void NrSession::process(const NrTarget& target, D3D12_RESOURCE_STATES state)
                        (!locked || frame.route == settings_.route);
     const bool call = inputs_.calls.update(frame.route, frame.backend, valid);
     const bool vectors = inputs_.vectors.update(frame.route, frame.backend, valid && frame.vectors.texture);
+    const bool automatic = settings_.position == NR_AUTOPOS;
     const bool scene = inputs_.scenes.update(frame.route, frame.backend, valid && frame.scene &&
-                       (settings_.position == frame.stage || (settings_.position == NR_AUTOPOS && frame.stage == NR_POST)));
+                       frame.stage == (automatic ? NR_POST : settings_.position));
+    // An ambiguous or invalidated recording can already have written its projection.
+    // Never apply a second correction at Present on such a frame.
     const bool unavailable = (locked && !call) ||
                              (require_scene && !scene) || (!scene && frame.applied);
     const int stage = scene ? frame.stage : settings_.position <= NR_MARKER ? settings_.position : NR_BEFORE_FX;
@@ -425,9 +441,16 @@ void NrSession::process(const NrTarget& target, D3D12_RESOURCE_STATES state)
     const bool packed_hdr = !vd_shared_supports_r11(engine_) && settings_.position >= NR_PRE &&
                             inputs_.scene_format == DXGI_FORMAT_R11G11B10_FLOAT &&
                             (!locked || frame.route == settings_.route || inputs_.route == settings_.route);
-    status_.route_reason = packed_hdr ? "r11g11b10" :
-        unavailable ? "locked" : scene ? (frame.applied ? "scene" : "seed") :
-        settings_.position == NR_AUTOPOS && vectors && !frame.vectors.depth ? "no_depth" : "present";
+    if (!scene && frame.applied) status_.route_reason = "projected";
+    else if (packed_hdr) status_.route_reason = "r11g11b10";
+    else if (unavailable) status_.route_reason = "locked";
+    else if (scene) status_.route_reason = frame.applied ? "scene" : "seed";
+    else if (!automatic || !call) status_.route_reason = "present";
+    else if (!vectors) status_.route_reason = "no_motion";
+    else if (!frame.vectors.depth) status_.route_reason = "no_depth";
+    else if (frame.scene) status_.route_reason = "warming";
+    else if (frame.vectors.motion.reset) status_.route_reason = "reset";
+    else status_.route_reason = "no_scene";
 #ifdef VOLTA_FRAME_TRACE
     status_.metrics = frame.metrics;
     status_.raw_route = frame.route;
@@ -473,8 +496,13 @@ void NrSession::process(const NrTarget& target, D3D12_RESOURCE_STATES state)
             bridge_.request_reset();
             return;
         }
-        if (listen && vectors) options.motion = frame.vectors.motion;
-        else if (listen && !frame.token) options.motion = snapshot.motion;
+        if (listen && vectors) {
+            options.motion = frame.vectors.motion;
+            // A candidate with no published scene delta has a synthetic reset for the projection.
+            // Keep the independent Present history while confirming continuity. A one-off
+            // producer reset on an already active stream is handled by the scene path above.
+            if (automatic && frame.scene && !scene) options.motion.reset = false;
+        } else if (listen && !frame.token) options.motion = snapshot.motion;
         processed = bridge_.process(backbuffer.Get(), options);
         if (processed && status_.motion != bridge_.motion_active()) {
             status_.motion = bridge_.motion_active();
@@ -582,7 +610,6 @@ void NrSession::shutdown()
         engine_ = nullptr;
     }
     status_ = NrStatus{};
-    applied_style_ = -1;
     params_dirty_ = true;
     started_ = false;
     stopping_ = false;
@@ -640,9 +667,15 @@ void NrSession::set_settings(const NrSettings& settings)
         inputs_ = {};
     else if (settings.route != settings_.route)
         inputs_.select(settings.route);
+    else if (settings.position != settings_.position)
+        inputs_.scenes = {};
+    const VdLook before = resolve_look(settings_), after = resolve_look(settings);
+    bool reset_look = before.count != after.count;
+    for (int i = 0; i < after.count && i < VD_MAX_PASSES; ++i)
+        reset_look |= before.passes[i].style != after.passes[i].style;
     if (settings.reuse != settings_.reuse || settings.temporal != settings_.temporal || settings.fixed_noise != settings_.fixed_noise ||
         settings.position != settings_.position || settings.route != settings_.route ||
-        settings.width != settings_.width || settings.height != settings_.height || settings.style != settings_.style ||
+        settings.width != settings_.width || settings.height != settings_.height || reset_look ||
         settings.enabled != settings_.enabled || settings.view != settings_.view) {
         bridge_.request_reset();
         NrScheduler::invalidate();

@@ -3,6 +3,7 @@ r"""Exercise pre/post-upscale NR and verify the actual D3D12 frame presented by 
     python tools/test_scene.py "C:\path\to\amd_fidelityfx_dx12.dll" [pack] [--version-index 0]
     python tools/test_scene.py "C:\path\to\amd_fidelityfx_dx12.dll" --case before --case after
     python tools/test_scene.py --xess "C:\path\to\libxess.dll" [pack] [--case after]
+    python tools/test_scene.py --xess "C:\path\to\libxess.dll" --look --case before --case after
     python tools/test_scene.py --ngx "C:\path\to\amd_fidelityfx_dx12.dll" --case before
     python tools/test_scene.py --ngx --xess "C:\path\to\libxess.dll" --case after
 
@@ -328,7 +329,12 @@ if __name__ == "__main__":
     parser.add_argument("--xess", action="store_true", help="test Intel XeSS-SR instead of AMD FSR")
     parser.add_argument("--ngx", action="store_true", help="wrap FSR or XeSS with the test NGX stub to check nested routing")
     parser.add_argument("--case", choices=CASES, action="append", help="run selected cases with a direct runtime reference")
+    parser.add_argument("--look", action="store_true", help="process the scene with two independently configured NR passes")
     args = parser.parse_args()
+    if args.look:
+        for settings in CASES.values():
+            settings.update(Passes=2, Skin=80, Pass2FollowPass1=0, Pass2Style=2, Pass2Skin=30,
+                            Pass2Tone=0.6, Pass2Structure=0.8, EditStrength=0.9, DeltaPasses=0.5)
     try:
         run(args.dll, args.pack.resolve(), args.version_index, args.case, xess=args.xess, ngx=args.ngx)
     except (OSError, ValueError, struct.error, subprocess.TimeoutExpired) as error:

@@ -47,6 +47,24 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
     return FALSE;
 }
 
+constexpr const wchar_t* kCancelEventName = L"Local\\VoltaNRLoaderCancel";
+HANDLE g_cancel_event = nullptr;
+
+bool is_cancelled()
+{
+    if (g_interrupted.load(std::memory_order_acquire)) return true;
+    return g_cancel_event && WaitForSingleObject(g_cancel_event, 0) == WAIT_OBJECT_0;
+}
+
+void wait_or_cancel(DWORD ms)
+{
+    if (g_cancel_event) {
+        WaitForSingleObject(g_cancel_event, ms);
+    } else {
+        Sleep(ms);
+    }
+}
+
 enum class InjectMode { Hook, Direct };
 
 struct LoaderOptions {
@@ -60,6 +78,7 @@ struct LoaderOptions {
     bool use_shell = false;
     bool suspended = false;
     bool elevate = false;
+    bool no_window = false;
     bool follow = false;
     bool wait_ready = true;
     int timeout_s = 60;
@@ -118,6 +137,7 @@ const char* kUsage =
     "  --delay ms           in-DLL init delay before D3D12 hooking (default 0)\n"
     "  --timeout s          max seconds to wait for target process / injection (default 60)\n"
     "  --elevate            relaunch elevated via UAC (needed when official launcher runs as Admin)\n"
+    "  --no-window          hide the elevated console window when used with --elevate\n"
     "  --follow             after injection, keep tailing voltanr_hook.log until exit or Ctrl+C\n"
     "  --no-wait-ready      exit immediately after injection/unhook without waiting for engine init\n"
     "  --dll path           path to voltanr_hook.dll (default: next to dlss5.exe)\n"
@@ -216,7 +236,7 @@ bool is_elevated()
     return ok && elev.TokenIsElevated != 0;
 }
 
-bool relaunch_elevated(int argc, wchar_t** argv, const std::wstring& log_path)
+bool relaunch_elevated(int argc, wchar_t** argv, const std::wstring& log_path, bool no_window)
 {
     wchar_t self_path[MAX_PATH] = {};
     if (!GetModuleFileNameW(nullptr, self_path, MAX_PATH)) return false;
@@ -231,6 +251,10 @@ bool relaunch_elevated(int argc, wchar_t** argv, const std::wstring& log_path)
     DeleteFileW(loader_log.c_str());
     DeleteFileW(log_path.c_str());
 
+    hook_ipc::CrossIlSecurity sec;
+    HANDLE cancel_event = CreateEventW(sec.get(), TRUE, FALSE, kCancelEventName);
+    if (cancel_event) ResetEvent(cancel_event);
+
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -238,14 +262,16 @@ bool relaunch_elevated(int argc, wchar_t** argv, const std::wstring& log_path)
     sei.lpFile = self_path;
     sei.lpParameters = params.c_str();
     sei.lpDirectory = dir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
+    sei.nShow = no_window ? SW_HIDE : SW_SHOWNORMAL;
     std::printf("relaunching elevated: %ls %ls\n", self_path, params.c_str());
     if (!ShellExecuteExW(&sei)) {
         std::fprintf(stderr, "UAC elevation refused or failed (error %lu)\n", GetLastError());
+        if (cancel_event) CloseHandle(cancel_event);
         return false;
     }
     if (!sei.hProcess) {
         std::printf("elevated process started (no handle returned)\n");
+        if (cancel_event) CloseHandle(cancel_event);
         return true;
     }
 
@@ -278,6 +304,7 @@ bool relaunch_elevated(int argc, wchar_t** argv, const std::wstring& log_path)
     DWORD exit_code = 0;
     GetExitCodeProcess(sei.hProcess, &exit_code);
     CloseHandle(sei.hProcess);
+    if (cancel_event) CloseHandle(cancel_event);
     std::printf("elevated dlss5 exited with code %lu\n", exit_code);
     return exit_code == 0;
 }
@@ -905,11 +932,11 @@ bool inject_raw_into_handle(HANDLE proc, DWORD pid, const std::wstring& dll_path
     }
 
     const bool loaded = is_module_loaded(pid, dll_path);
-    if (!loaded && exit_code == 0) {
+    if (!loaded && (exit_code == 0 || (exit_code & 0xFFFFu) != 0)) {
         lprint(true,
-               "direct inject [600]: LoadLibraryW returned NULL for %ls (PID %lu); check DLL name (.asi for external DX12 ReShade), "
-               "ReShade.ini, or security/anti-cheat block\n",
-               dll_path.c_str(), pid);
+               "direct inject [600]: LoadLibraryW failed for %ls (PID %lu, low32=0x%08lx, module_loaded=no); "
+               "ensure the game was closed before arming, check .asi name / ReShade.ini, or security/anti-cheat block\n",
+               dll_path.c_str(), pid, exit_code);
         return false;
     }
     lprint(false, "LoadLibraryW finished (low32=0x%08lx, module_loaded=%s)\n", exit_code, loaded ? "yes" : "unknown");
@@ -943,17 +970,17 @@ bool run_reshade_direct_mode(const LoaderOptions& opt, LaunchedProcess& launched
     DWORD pid = launched.pid;
     std::wstring exe_name = pid ? std::wstring(hook_ipc::basename_of(opt.launch_exe.c_str())) : L"";
 
-    while (!pid && !g_interrupted.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+    while (!pid && !is_cancelled() && GetTickCount64() < deadline) {
         const FoundProcess fp = find_running_target(opt.targets);
         if (fp.pid) {
             pid = fp.pid;
             exe_name = fp.exe;
             break;
         }
-        Sleep(10);
+        wait_or_cancel(10);
     }
 
-    if (g_interrupted.load(std::memory_order_acquire)) {
+    if (is_cancelled()) {
         lprint(true, "cancelled by user\n");
         return false;
     }
@@ -1015,9 +1042,9 @@ bool wait_post_reshade(const LoaderOptions& opt, DWORD pid, LaunchedProcess& lau
 
     if (opt.follow) {
         lprint(false, "following %ls (Ctrl+C to detach; game keeps running)...\n", opt.log_path.c_str());
-        while (!g_interrupted.load(std::memory_order_acquire) && is_pid_alive(pid)) {
+        while (!is_cancelled() && is_pid_alive(pid)) {
             tail_new_log_bytes(opt.log_path, log_offset);
-            Sleep(150);
+            wait_or_cancel(150);
         }
         tail_new_log_bytes(opt.log_path, log_offset);
         return true;
@@ -1027,7 +1054,7 @@ bool wait_post_reshade(const LoaderOptions& opt, DWORD pid, LaunchedProcess& lau
     if (opt.wait_ready) {
         const ULONGLONG ready_deadline = GetTickCount64() + static_cast<ULONGLONG>(std::min(std::max(opt.timeout_s, 15), 90)) * 1000ULL;
         bool saw_log = false;
-        while (!g_interrupted.load(std::memory_order_acquire) && GetTickCount64() < ready_deadline) {
+        while (!is_cancelled() && GetTickCount64() < ready_deadline) {
             if (file_exists(opt.log_path)) {
                 saw_log = true;
                 tail_new_log_bytes(opt.log_path, log_offset);
@@ -1049,10 +1076,13 @@ bool wait_post_reshade(const LoaderOptions& opt, DWORD pid, LaunchedProcess& lau
                 }
             }
             if (!is_pid_alive(pid)) break;
-            Sleep(150);
+            wait_or_cancel(150);
         }
         tail_new_log_bytes(opt.log_path, log_offset);
-        if (!saw_log) {
+        if (is_cancelled()) {
+            lprint(true, "cancelled by user\n");
+            ok = false;
+        } else if (!saw_log) {
             lprint(true, "warning: ReShade.log did not appear at %ls\n", opt.log_path.c_str());
             ok = false;
         }
@@ -1177,6 +1207,8 @@ bool parse_options(int argc, wchar_t** argv, LoaderOptions& opt)
             opt.timeout_s = std::max(1, _wtoi(value()));
         } else if (a == L"--elevate") {
             opt.elevate = true;
+        } else if (a == L"--no-window") {
+            opt.no_window = true;
         } else if (a == L"--follow" || a == L"--wait") {
             opt.follow = true;
         } else if (a == L"--no-wait-ready") {
@@ -1261,7 +1293,7 @@ int wmain(int argc, wchar_t** argv)
         } else {
             log_path = exe_directory() + L"\\voltanr_hook.log";
         }
-        return relaunch_elevated(argc, argv, log_path) ? 0 : 1;
+        return relaunch_elevated(argc, argv, log_path, opt.no_window) ? 0 : 1;
     }
 
     // Apply presets & default targets (nte / sp are UE + ACE games -> XXMI WWMI/EFMI default: DIRECT + 500ms delay).
@@ -1343,10 +1375,16 @@ int wmain(int argc, wchar_t** argv)
         }
 
         SetConsoleCtrlHandler(&console_ctrl_handler, TRUE);
+        hook_ipc::CrossIlSecurity cancel_sec;
+        g_cancel_event = CreateEventW(cancel_sec.get(), TRUE, FALSE, kCancelEventName);
+        if (g_cancel_event && GetLastError() != ERROR_ALREADY_EXISTS) {
+            ResetEvent(g_cancel_event);
+        }
         HANDLE mutex = CreateMutexW(nullptr, TRUE, hook_ipc::kLoaderMutexName);
         if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
             lprint(true, "another instance of dlss5 is already running\n");
             if (mutex) CloseHandle(mutex);
+            if (g_cancel_event) { CloseHandle(g_cancel_event); g_cancel_event = nullptr; }
             if (g_loader_log) { std::fclose(g_loader_log); g_loader_log = nullptr; }
             return 1;
         }
@@ -1364,6 +1402,10 @@ int wmain(int argc, wchar_t** argv)
         if (g_loader_log) {
             std::fclose(g_loader_log);
             g_loader_log = nullptr;
+        }
+        if (g_cancel_event) {
+            CloseHandle(g_cancel_event);
+            g_cancel_event = nullptr;
         }
         CloseHandle(mutex);
         return ok ? 0 : 1;

@@ -4,6 +4,12 @@
 #define VOLTA_UPSCALE_BACKEND L"volta_xess_backend.dll"
 #include "upscale_adapters.h"
 #include <cstddef>
+#ifdef VOLTA_NATIVE_XESS
+// The dedicated libxess.dll replacement has a fixed export table, including
+// ordinals. Keep the generic host and OptiScaler provider exports unchanged.
+#undef VOLTA_API
+#define VOLTA_API extern "C"
+#endif
 #ifdef VOLTA_XESS_PROVIDER
 #include <wrl/client.h>
 #endif
@@ -342,8 +348,10 @@ FORWARD(xessVKInit, (Handle a, const void* b), (a,b))
 FORWARD(xessVKGetInitParams, (Handle a, void* b), (a,b))
 FORWARD(xessVKExecute, (Handle a, void* b, const void* c), (a,b,c))
 FORWARD(xessVKGetResourcesToDump, (Handle a, void** b), (a,b))
+#ifndef VOLTA_NATIVE_XESS
 // libxess_dx11.dll is a separate Intel binary. Forward these only if the selected backend exports them.
 FORWARD(xessD3D11CreateContext, (void* a, Handle* b), (a,b))
 FORWARD(xessD3D11Init, (Handle a, const void* b), (a,b))
 FORWARD(xessD3D11GetInitParams, (Handle a, void* b), (a,b))
 FORWARD(xessD3D11Execute, (Handle a, const void* b), (a,b))
+#endif

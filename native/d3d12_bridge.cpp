@@ -528,7 +528,8 @@ bool D3D12Bridge::process(ID3D12Resource* backbuffer, const BridgeFrameOptions& 
     if (!prepare_motion(options.motion, frame)) return false;
     const bool has_motion = frame.motion_format != VD_MOTION_NONE;
     const bool has_depth = frame.depth_offset != 0;
-    if (motion_active_ != has_motion || depth_active_ != has_depth) reset_ = true;
+    // Scene deltas keep their motion history through a depth-only interruption.
+    if (motion_active_ != has_motion || (!options.export_delta && depth_active_ != has_depth)) reset_ = true;
     motion_active_ = has_motion;
     depth_active_ = has_depth;
 

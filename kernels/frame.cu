@@ -72,7 +72,7 @@ __device__ __forceinline__ int mirror(int index, int extent)
     return index < extent ? index : max(0, 2 * extent - 2 - index);
 }
 
-#if PREP_MODE == 2
+#if PREP_MODE == 2 || defined(NR_LOOK)
 struct Catmull { float outer0, middle, outer3, w0, w3, g; };
 
 __device__ __forceinline__ Catmull catmull(float normalized, int dimension)
@@ -138,13 +138,22 @@ __device__ __forceinline__ float3 sample_history(const half* history, int H, int
 }
 #endif
 
+// The optional add-on module uses the same feature encoding as the pack.
+// Keep the exported pack's prep/compose signatures unchanged.
 extern "C" __global__ void prep(
     const unsigned* __restrict__ color,     // [Hp][Wp] BGRA8
     const half* __restrict__ history,       // [Hp][Wp][4] previous result (PREP_MODE >= 1)
     const float* __restrict__ motion,       // [Hp][Wp][2] normalised history-UV offsets (PREP_MODE == 2)
     half* __restrict__ features,            // [Hn][Wn][16]
-    int Hp, int Wp, int Hn, int Wn, int frame_index, float style, float tone, float structure)
+    int Hp, int Wp, int Hn, int Wn, int frame_index, float style, float tone, float structure
+#ifdef NR_LOOK
+    , int mode, float skin
+#endif
+    )
 {
+#ifndef NR_LOOK
+    constexpr int mode = PREP_MODE;
+#endif
     const long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= (long long)Hn * Wn) return;
     const int y = (int)(id / Wn), x = (int)(id % Wn);
@@ -156,15 +165,14 @@ extern "C" __global__ void prep(
     f[3] = f2h(1.0f);
     const float3 c = unpack_bgra(color[source]);
     f[4] = scaled(c.x); f[5] = scaled(c.y); f[6] = scaled(c.z);
-#if PREP_MODE == 0
-    f[7] = f[4]; f[8] = f[5]; f[9] = f[6];
-#elif PREP_MODE == 1
-    {
+    if (mode == 0) {
+        f[7] = f[4]; f[8] = f[5]; f[9] = f[6];
+    } else if (mode == 1) {
         const half* hp = history + source * 4;
         f[7] = scaled(h2f(hp[0])); f[8] = scaled(h2f(hp[1])); f[9] = scaled(h2f(hp[2]));
     }
-#else
-    {
+#if PREP_MODE == 2 || defined(NR_LOOK)
+    else {
         const float u = ((float)sx + 0.5f) / (float)Wp + motion[source * 2];
         const float v = ((float)sy + 0.5f) / (float)Hp + motion[source * 2 + 1];
         const float3 hs = sample_history(history, Hp, Wp, u, v);
@@ -173,6 +181,15 @@ extern "C" __global__ void prep(
 #endif
     f[10] = f2h(style); f[11] = f2h(tone); f[12] = f2h(structure);
     f[13] = f2h(-1.0f); f[14] = f2h(-1.0f); f[15] = f2h(0.0f);
+#ifdef NR_LOOK
+    // Independent face steering turns on the model's own automatic mask.
+    // At the stock setting, retain the existing pack's unmasked convention.
+    if (skin < 1.0f) {
+        f[12] = f2h(1.0f);
+        f[13] = f2h(skin);
+        f[14] = f2h(structure);
+    }
+#endif
     const uint4* packed = reinterpret_cast<const uint4*>(f);
     uint4* dst = reinterpret_cast<uint4*>(features + (size_t)id * 16);
     dst[0] = packed[0]; dst[1] = packed[1];
@@ -180,49 +197,98 @@ extern "C" __global__ void prep(
 
 __device__ __forceinline__ float clamp01(float v) { return fminf(fmaxf(v, 0.0f), 1.0f); }
 
+#ifdef NR_LOOK
+// Fine-tune the change in stops, using a finite black floor. Keep exact
+// endpoints, including a zero edit on a frame with non-empty history.
+__device__ __forceinline__ float look_linear(float x)
+{
+    return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
+}
+
+__device__ __forceinline__ float look_edit(float input, float result, float strength)
+{
+    if (strength == 1.0f) return result;
+    if (strength == 0.0f) return input;
+    const float floor = 1.0f / 1024.0f;
+    const float a = look_linear(input), b = look_linear(clamp01(result));
+    const float low_a = fmaxf(a, floor), low_b = fmaxf(b, floor);
+    const float change = log2f(low_b) - log2f(low_a);
+    float adjusted = low_b * exp2f((strength - 1.0f) * change);
+    // Near black, fade the curvature of the log edit to zero. Subtracting
+    // the floored line keeps the true endpoints even if only one is black.
+    if (fminf(a, b) < floor) {
+        const float curve = adjusted - (low_a + (low_b - low_a) * strength);
+        adjusted = a + (b - a) * strength + curve * (fminf(a, b) / floor);
+    }
+    adjusted = clamp01(adjusted);
+    return adjusted <= 0.0031308f ? 12.92f * adjusted : 1.055f * powf(adjusted, 1.0f / 2.4f) - 0.055f;
+}
+#endif
+
 extern "C" __global__ void compose(
     const half* __restrict__ head,          // [Hn][Wn][4]
     const unsigned* __restrict__ color,     // [Hp][Wp] BGRA8
     const half* __restrict__ features,      // [Hn][Wn][16] (COMPOSE_TEMPORAL: history in 7..9)
     half* __restrict__ history_out,         // [Hp][Wp][4] the result, for the next frame
     unsigned* __restrict__ out,             // [Hp][Wp] packed delta or result
-    int Hp, int Wp, int Wn, float intensity, float blend_scale)
+    int Hp, int Wp, int Wn, float intensity, float blend_scale
+#ifdef NR_LOOK
+    , int temporal, int output_mode, const unsigned* original, float edit, float extra
+#endif
+    )
 {
+#ifndef NR_LOOK
+    constexpr int temporal = COMPOSE_TEMPORAL, output_mode = COMPOSE_OUT;
+#endif
     const long long id = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= (long long)Hp * Wp) return;
     const int y = (int)(id / Wp), x = (int)(id % Wp);
     const size_t net = (size_t)y * Wn + x;
     const uint2 hraw = *reinterpret_cast<const uint2*>(head + net * 4);
     const half* h = reinterpret_cast<const half*>(&hraw);
-    const float3 c = unpack_bgra(color[id]);
+    float3 c = unpack_bgra(color[id]);
     float3 r;
     r.x = clamp01(c.x + h2f(h[0]) * 0.25f);
     r.y = clamp01(c.y + h2f(h[1]) * 0.25f);
     r.z = clamp01(c.z + h2f(h[2]) * 0.25f);
-#if COMPOSE_TEMPORAL
-    {
+    if (temporal) {
         const float alpha = clamp01(1.0f / (1.0f + expf(-h2f(h[3]))) * blend_scale);
         const half* fp = features + net * 16 + 7;
         r.x += alpha * ((h2f(fp[0]) * 8.0f + 0.5f) - r.x);
         r.y += alpha * ((h2f(fp[1]) * 8.0f + 0.5f) - r.y);
         r.z += alpha * ((h2f(fp[2]) * 8.0f + 0.5f) - r.z);
     }
-#endif
     half hist[4] = {f2h(r.x), f2h(r.y), f2h(r.z), f2h(1.0f)};
     *reinterpret_cast<uint2*>(history_out + (size_t)id * 4) = *reinterpret_cast<const uint2*>(hist);
 
+#ifdef NR_LOOK
+    // The history above is local to this pass and must not accumulate display edits.
+    r.x = look_edit(c.x, r.x, edit);
+    r.y = look_edit(c.y, r.y, edit);
+    r.z = look_edit(c.z, r.z, edit);
+    if (original) {
+        // Repeat only the last change. Express the finished stack relative
+        // to the untouched game image for Present, scene export and reuse.
+        if (extra != 0.0f) {
+            r.x = clamp01(r.x + extra * (r.x - c.x));
+            r.y = clamp01(r.y + extra * (r.y - c.y));
+            r.z = clamp01(r.z + extra * (r.z - c.z));
+        }
+        c = unpack_bgra(original[id]);
+    }
+#endif
     const float blend = clamp01(intensity);
     float3 d;   // result - colour
     d.x = blend * (r.x - c.x); d.y = blend * (r.y - c.y); d.z = blend * (r.z - c.z);
-#if COMPOSE_OUT == 0
-    const unsigned dr = (unsigned)fminf(fmaxf(d.x * 511.0f + 512.5f, 0.0f), 1023.0f);
-    const unsigned dg = (unsigned)fminf(fmaxf(d.y * 511.0f + 512.5f, 0.0f), 1023.0f);
-    const unsigned db = (unsigned)fminf(fmaxf(d.z * 511.0f + 512.5f, 0.0f), 1023.0f);
-    out[id] = dr | (dg << 10) | (db << 20) | 0xC0000000u;
-#else
-    const unsigned rr = (unsigned)(clamp01(c.x + d.x) * 255.0f + 0.5f);
-    const unsigned gg = (unsigned)(clamp01(c.y + d.y) * 255.0f + 0.5f);
-    const unsigned bb = (unsigned)(clamp01(c.z + d.z) * 255.0f + 0.5f);
-    out[id] = bb | (gg << 8) | (rr << 16) | 0xFF000000u;
-#endif
+    if (output_mode == 0) {
+        const unsigned dr = (unsigned)fminf(fmaxf(d.x * 511.0f + 512.5f, 0.0f), 1023.0f);
+        const unsigned dg = (unsigned)fminf(fmaxf(d.y * 511.0f + 512.5f, 0.0f), 1023.0f);
+        const unsigned db = (unsigned)fminf(fmaxf(d.z * 511.0f + 512.5f, 0.0f), 1023.0f);
+        out[id] = dr | (dg << 10) | (db << 20) | 0xC0000000u;
+    } else {
+        const unsigned rr = (unsigned)(clamp01(c.x + d.x) * 255.0f + 0.5f);
+        const unsigned gg = (unsigned)(clamp01(c.y + d.y) * 255.0f + 0.5f);
+        const unsigned bb = (unsigned)(clamp01(c.z + d.z) * 255.0f + 0.5f);
+        out[id] = bb | (gg << 8) | (rr << 16) | 0xFF000000u;
+    }
 }

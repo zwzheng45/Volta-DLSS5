@@ -2,6 +2,9 @@
 #include "vdlss.h"
 
 #include "cuda_api.h"
+#ifdef VD_NR_LOOK
+#include "nr_look_cubin.h"
+#endif
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -119,6 +122,18 @@ struct VdEngine {
     CUgraphExec net_graph = nullptr;
     std::vector<CUdeviceptr> buffers;
     int buf_input = -1, buf_output = -1, buf_motion = -1, buf_features = -1;
+#ifdef VD_NR_LOOK
+    VdLook look{1, 1.0f, 0.0f, {{0, 1, 1, 1}}};
+    int buf_head = -1, buf_history = -1;
+    CUfunction look_prep = nullptr, look_compose = nullptr;
+    CUdeviceptr intermediate = 0, pass_history[VD_MAX_PASSES - 1] = {};
+    int param_blend_scale = -1, param_intensity = -1;
+
+    bool custom_look() const
+    {
+        return look.count > 1 || look.passes[0].skin != 1.0f || look.edit_strength != 1.0f || look.delta_passes != 0.0f;
+    }
+#endif
     // Two page-locked input and output buffers: the caller may fill the next input and still read the
     // previous output while a frame is running.
     void* host_inputs[2] = {nullptr, nullptr};
@@ -174,6 +189,15 @@ void release_plan(VdEngine* e)
     for (CUdeviceptr p : e->buffers)
         if (p) cu.cuMemFree_v2(p);
     e->buffers.clear();
+#ifdef VD_NR_LOOK
+    e->buf_head = e->buf_history = -1;
+    for (CUdeviceptr& history : e->pass_history) {
+        if (history) cu.cuMemFree_v2(history);
+        history = 0;
+    }
+    if (e->intermediate) cu.cuMemFree_v2(e->intermediate);
+    e->intermediate = 0;
+#endif
     if (e->motion_spare) cu.cuMemFree_v2(e->motion_spare);
     e->motion_spare = 0;
     if (e->depth_planes) cu.cuMemFree_v2(e->depth_planes);
@@ -217,6 +241,10 @@ int parse_pack(VdEngine* e, const std::vector<char>& file)
             const int index = e->param_index(name, kind == "i");
             e->params[index].is_int = kind == "i";
             e->params[index].value = value;
+#ifdef VD_NR_LOOK
+            if (name == "blend_scale") e->param_blend_scale = index;
+            if (name == "intensity") e->param_intensity = index;
+#endif
         } else if (record == "module" || record == "weight") {
             size_t index = 0, offset = 0, size = 0;
             std::string name;
@@ -334,16 +362,16 @@ int run_section(VdEngine* e, const std::string& name)
 }
 
 // Shared by the two ways of feeding a frame: decides how the history is used and stamps the frame index.
-void begin_frame(VdEngine* e, int temporal, int reset, int* prep, bool* use_history)
+int begin_frame(VdEngine* e, int temporal, int reset)
 {
     if (reset) {
         e->history_valid = false;
         e->frame_index = 0;
     }
-    *use_history = temporal != VD_TEMPORAL_OFF && e->history_valid;
-    *prep = !*use_history ? 0 : (temporal == VD_TEMPORAL_MOTION ? 2 : 1);
     for (Param& p : e->params)
         if (p.name == "frame_index") p.value = e->fixed_noise ? 0.0f : float(e->frame_index);
+    if (temporal == VD_TEMPORAL_OFF || !e->history_valid) return 0;
+    return temporal == VD_TEMPORAL_MOTION ? 2 : 1;
 }
 
 // One thread per element, 256 threads per block.
@@ -351,6 +379,95 @@ int launch_flat(VdEngine* e, CUfunction fn, unsigned long long elements, void** 
 {
     const unsigned blocks = unsigned((elements + 255) / 256);
     return check(cu.cuLaunchKernel(fn, blocks, 1, 1, 256, 1, 1, 0, e->stream, arguments, nullptr), what);
+}
+
+// The captured graph only reads features and writes the head. Both the pack's
+// frame kernels and the extended ones can therefore run the same graph.
+int run_net(VdEngine* e, CUdeviceptr offsets)
+{
+    if (offsets) {
+        Plan& p = *e->plan;
+        CUdeviceptr features = e->buffers[size_t(e->buf_features)];
+        void* fix[] = {&offsets, &features, &p.hp, &p.wp, &p.hn, &p.wn};
+        if (launch_flat(e, e->fn_history_fix, size_t(p.hn) * p.wn, fix, "cuLaunchKernel shared_history_fix")) return -1;
+    }
+    return e->net_graph ? check(cu.cuGraphLaunch(e->net_graph, e->stream), "cuGraphLaunch net") : run_section(e, "net");
+}
+
+#ifdef VD_NR_LOOK
+// Allocate before waiting on a shared fence. Retain the high-water allocation
+// until the plan changes so the render loop never frees in-flight buffers.
+int prepare_look(VdEngine* e)
+{
+    if (!e->custom_look()) return 0;
+    const Plan& p = *e->plan;
+    const size_t pixels = size_t(p.hp) * p.wp, net = size_t(p.hn) * p.wn;
+    auto fits = [&](int index, size_t bytes) { return index >= 0 && p.buffers[size_t(index)].bytes >= bytes; };
+    if (e->param_blend_scale < 0 || e->param_intensity < 0) return fail("the pack lacks NR blend parameters");
+    if (!fits(e->buf_features, net * 32) || !fits(e->buf_head, net * 8) || !fits(e->buf_history, pixels * 8) ||
+        !fits(e->buf_input, pixels * 4) || !fits(e->buf_output, pixels * 4))
+        return fail("the pack lacks the frame buffers for NR look controls");
+    if (!e->look_prep) {
+        CUmodule module = nullptr;
+        if (check(cu.cuModuleLoadData(&module, kNrLookCubin), "cuModuleLoadData (NR look)")) return -1;
+        CUfunction prep = nullptr, compose = nullptr;
+        if (check(cu.cuModuleGetFunction(&prep, module, "prep"), "NR look prep") ||
+            check(cu.cuModuleGetFunction(&compose, module, "compose"), "NR look compose")) {
+            cu.cuModuleUnload(module);
+            return -1;
+        }
+        e->modules.push_back(module);
+        e->look_prep = prep;
+        e->look_compose = compose;
+    }
+    if (e->look.count > 1 && !e->intermediate &&
+        check(cu.cuMemAlloc_v2(&e->intermediate, pixels * 4), "cuMemAlloc (NR intermediate)")) return -1;
+    for (int i = 1; i < e->look.count; ++i) {
+        CUdeviceptr& history = e->pass_history[i - 1];
+        if (!history && check(cu.cuMemAlloc_v2(&history, pixels * 8), "cuMemAlloc (NR pass history)")) return -1;
+    }
+    return 0;
+}
+
+int run_look(VdEngine* e, int prep, int out_mode, CUdeviceptr offsets)
+{
+    Plan& p = *e->plan;
+    VdLook& look = e->look;
+    CUdeviceptr input = e->buffers[size_t(e->buf_input)], color = input;
+    CUdeviceptr features = e->buffers[size_t(e->buf_features)], head = e->buffers[size_t(e->buf_head)];
+    CUdeviceptr motion = prep == 2 ? e->buffers[size_t(e->buf_motion)] : 0;
+    int frame = e->fixed_noise ? 0 : e->frame_index, temporal = int(prep != 0);
+    float blend_scale = e->params[size_t(e->param_blend_scale)].value;
+    for (int i = 0; i < look.count; ++i) {
+        VdLookPass& pass = look.passes[i];
+        CUdeviceptr history = i ? e->pass_history[i - 1] : e->buffers[size_t(e->buf_history)];
+        void* args[] = {&color, &history, &motion, &features, &p.hp, &p.wp, &p.hn, &p.wn, &frame,
+                        &pass.style, &pass.tone, &pass.structure, &prep, &pass.skin};
+        if (launch_flat(e, e->look_prep, size_t(p.hn) * p.wn, args, "NR look prep") || run_net(e, offsets)) return -1;
+
+        // Alternate two BGRA surfaces, always finishing in the plan output.
+        // Keep the original intact to blend the whole stack exactly once.
+        const int remaining = look.count - 1 - i;
+        CUdeviceptr dst = remaining % 2 ? e->intermediate : e->buffers[size_t(e->buf_output)];
+        CUdeviceptr original = remaining ? 0 : input;
+        float intensity = remaining ? 1.0f : e->params[size_t(e->param_intensity)].value;
+        int mode = remaining ? int(VD_OUT_BGRA8) : out_mode;
+        void* compose[] = {&head, &color, &features, &history, &dst, &p.hp, &p.wp, &p.wn, &intensity, &blend_scale,
+                           &temporal, &mode, &original, &look.edit_strength, &look.delta_passes};
+        if (launch_flat(e, e->look_compose, size_t(p.hp) * p.wp, compose, "NR look compose")) return -1;
+        color = dst;
+    }
+    return 0;
+}
+#endif
+
+int run_passes(VdEngine* e, int prep, int out_mode, CUdeviceptr offsets)
+{
+#ifdef VD_NR_LOOK
+    if (e->custom_look()) return run_look(e, prep, out_mode, offsets);
+#endif
+    if (run_section(e, "prep" + std::to_string(prep)) || run_net(e, offsets)) return -1;
+    return run_section(e, std::string("compose") + (prep ? "1" : "0") + std::to_string(out_mode));
 }
 
 void release_shared(VdEngine* e)
@@ -529,6 +646,10 @@ int vd_select(VdEngine* e, int width, int height)
         if (desc.name == "output") e->buf_output = int(i);
         if (desc.name == "motion") e->buf_motion = int(i);
         if (desc.name == "features") e->buf_features = int(i);
+#ifdef VD_NR_LOOK
+        if (desc.name == "head") e->buf_head = int(i);
+        if (desc.name == "history") e->buf_history = int(i);
+#endif
     }
     if (e->buf_input < 0 || e->buf_output < 0) return fail("the plan lacks its input or output buffer");
     std::map<std::pair<int, std::string>, CUfunction> functions;
@@ -597,11 +718,38 @@ int vd_set_param(VdEngine* e, const char* name, float value)
     for (Param& p : e->params) {
         if (p.name == key) {
             p.value = value;
+#ifdef VD_NR_LOOK
+            if (key == "style") e->look.passes[0].style = value;
+            if (key == "tone") e->look.passes[0].tone = value;
+            if (key == "structure") e->look.passes[0].structure = value;
+#endif
             return 0;
         }
     }
     return fail("unknown parameter " + key);
 }
+
+#ifdef VD_NR_LOOK
+int vd_set_look(VdEngine* e, const VdLook* look)
+{
+    auto valid = [](float x, float upper) { return x >= 0.0f && x <= upper; };
+    if (!look || look->count < 1 || look->count > VD_MAX_PASSES ||
+        !valid(look->edit_strength, 2) || !valid(look->delta_passes, 3)) return fail("invalid NR look settings");
+    bool reset = e->look.count != look->count;
+    for (int i = 0; i < look->count; ++i) {
+        const VdLookPass& pass = look->passes[i];
+        if (!valid(pass.style, 2.0f / 128) || !valid(pass.skin, 1) || !valid(pass.structure, 1) || !valid(pass.tone, 1))
+            return fail("invalid NR pass settings");
+        reset |= e->look.passes[i].style != pass.style;
+    }
+    const VdLookPass& first = look->passes[0];
+    if (vd_set_param(e, "style", first.style) || vd_set_param(e, "tone", first.tone) ||
+        vd_set_param(e, "structure", first.structure)) return -1;
+    if (reset) clear_shared_history(e);
+    e->look = *look;
+    return 0;
+}
+#endif
 
 void* vd_input(VdEngine* e) { return e->host_inputs[e->input_slot]; }
 void* vd_output(VdEngine* e) { return e->host_outputs[e->ready_slot]; }
@@ -615,9 +763,10 @@ int vd_submit(VdEngine* e, int temporal, int out_mode, int reset)
     if (!scope.ok) return fail("cannot make the CUDA context current");
     if (e->motion_active) clear_shared_history(e);
     e->delta_valid = false; // the staging path overwrites the last shared delta
-    int prep = 0;
-    bool use_history = false;
-    begin_frame(e, temporal, reset, &prep, &use_history);
+#ifdef VD_NR_LOOK
+    if (prepare_look(e)) return -1;
+#endif
+    int prep = begin_frame(e, temporal, reset);
     if (prep == 2 && e->buf_motion < 0) return fail("the plan has no motion input");
     const size_t pixels = size_t(e->plan->wp) * size_t(e->plan->hp);
     QueryPerformanceCounter(&e->started);
@@ -625,9 +774,7 @@ int vd_submit(VdEngine* e, int temporal, int out_mode, int reset)
     if (check(cu.cuMemcpyHtoDAsync_v2(e->buffers[size_t(e->buf_input)], e->host_inputs[e->input_slot], pixels * 4, e->stream), "upload")) return -1;
     if (prep == 2 && check(cu.cuMemcpyHtoDAsync_v2(e->buffers[size_t(e->buf_motion)], e->host_motion, pixels * 8, e->stream), "upload motion"))
         return -1;
-    if (run_section(e, "prep" + std::to_string(prep))) return -1;
-    if (e->net_graph ? check(cu.cuGraphLaunch(e->net_graph, e->stream), "cuGraphLaunch net") : run_section(e, "net")) return -1;
-    if (run_section(e, std::string("compose") + (use_history ? "1" : "0") + std::to_string(out_mode))) return -1;
+    if (run_passes(e, prep, out_mode, 0)) return -1;
     e->flight_slot = e->ready_slot ^ 1;
     if (check(cu.cuMemcpyDtoHAsync_v2(e->host_outputs[e->flight_slot], e->buffers[size_t(e->buf_output)], pixels * 4, e->stream), "download"))
         return -1;
@@ -769,7 +916,7 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
     // pass even when the requested cadence would have reused the old delta this frame.
     const bool motion = motion_available(e, f);
     const bool depth = motion && depth_available(e, f);
-    const bool reset = f->reset || motion != e->motion_active || depth != e->depth_active;
+    const bool reset = f->reset || motion != e->motion_active || (!f->delta_pitch && depth != e->depth_active);
     int mode = VD_SHARED_BYPASS;
     if (f->mode == VD_SHARED_FULL || (f->mode == VD_SHARED_REUSE && reset)) mode = VD_SHARED_FULL;
     else if (f->mode == VD_SHARED_REUSE && e->delta_valid) mode = VD_SHARED_REUSE;
@@ -784,9 +931,11 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
     if (trace && e->motion_accumulating && !e->motion_spare &&
         check(cu.cuMemAlloc_v2(&e->motion_spare, size_t(hp) * size_t(wp) * 8), "cuMemAlloc (accumulated motion)"))
         return -1;
-    int prep = 0;
-    bool use_history = false;
-    if (full) begin_frame(e, f->temporal == VD_TEMPORAL_MOTION && !motion ? VD_TEMPORAL_ZERO : f->temporal, reset, &prep, &use_history);
+#ifdef VD_NR_LOOK
+    if (full && prepare_look(e)) return -1;
+#endif
+    const int temporal = f->temporal == VD_TEMPORAL_MOTION && !motion ? VD_TEMPORAL_ZERO : f->temporal;
+    const int prep = full ? begin_frame(e, temporal, reset) : 0;
 
     CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
     wait.params.fence.value = f->wait_value;
@@ -811,13 +960,24 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
         int mw = f->motion_width, mh = f->motion_height, pitch = f->motion_pitch, format = f->motion_format;
         float sx = f->motion_scale_x, sy = f->motion_scale_y, bx = f->motion_bias_x, by = f->motion_bias_y;
         CUdeviceptr z = depth ? raw + f->depth_offset : 0;
-        CUdeviceptr old_z = depth && trace ? e->depth_planes + e->depth_index * depth_bytes : 0;
+        CUdeviceptr old_z = depth && trace && e->depth_active ? e->depth_planes + e->depth_index * depth_bytes : 0;
         CUdeviceptr new_z = depth ? e->depth_planes + (1 - e->depth_index) * depth_bytes : 0;
         int dw = f->depth_width, dh = f->depth_height, dp = f->depth_pitch, inverted = f->depth_inverted;
         float bias = f->depth_bias;
-        void* arguments[] = {&raw, &mw, &mh, &pitch, &format, &sx, &sy, &bx, &by, &previous, &offsets, &hp, &wp,
+        CUdeviceptr write_offsets = offsets;
+        void* arguments[] = {&raw, &mw, &mh, &pitch, &format, &sx, &sy, &bx, &by, &previous, &write_offsets, &hp, &wp,
                              &z, &dw, &dh, &dp, &inverted, &bias, &old_z, &new_z};
-        status = launch_flat(e, depth ? e->fn_motion_depth : e->fn_motion, size_t(hp) * size_t(wp), arguments, "cuLaunchKernel shared_motion");
+        const size_t pixels = size_t(hp) * size_t(wp);
+        if (trace && depth && !old_z) {
+            // The v1 depth kernel expects a valid preceding map whenever it
+            // writes offsets. Trace motion separately on the first frame back,
+            // then populate only new_z. Never compare against pre-gap depth.
+            status = launch_flat(e, e->fn_motion, pixels, arguments, "cuLaunchKernel shared_motion");
+            previous = write_offsets = 0;
+            if (!status) status = launch_flat(e, e->fn_motion_depth, pixels, arguments, "cuLaunchKernel seed depth");
+        } else {
+            status = launch_flat(e, depth ? e->fn_motion_depth : e->fn_motion, pixels, arguments, "cuLaunchKernel shared_motion");
+        }
     }
     CUdeviceptr source = e->shared_ptr[0];
     int width = f->width, height = f->height, pitch = f->pitch, format = f->format, transfer = f->transfer;
@@ -827,15 +987,7 @@ int vd_shared_submit(VdEngine* e, const VdSharedFrame* f)
         void* arguments[] = {&source, &color, &width, &height, &pitch, &format, &hp, &wp, &transfer, &white};
         if (!status) status = launch_flat(e, packed ? e->fn_shared_down_r11 : e->fn_shared_down,
                                           (unsigned long long)hp * (unsigned long long)wp, arguments, "cuLaunchKernel shared_down");
-        if (!status) status = run_section(e, "prep" + std::to_string(prep));
-        if (!status && prep == 2) {
-            CUdeviceptr features = e->buffers[size_t(e->buf_features)];
-            int hn = e->plan->hn, wn = e->plan->wn;
-            void* fix[] = {&offsets, &features, &hp, &wp, &hn, &wn};
-            status = launch_flat(e, e->fn_history_fix, size_t(hn) * size_t(wn), fix, "cuLaunchKernel shared_history_fix");
-        }
-        if (!status) status = e->net_graph ? check(cu.cuGraphLaunch(e->net_graph, e->stream), "cuGraphLaunch net") : run_section(e, "net");
-        if (!status) status = run_section(e, std::string("compose") + (use_history ? "1" : "0") + "0");
+        if (!status) status = run_passes(e, prep, VD_OUT_DELTA10, prep == 2 ? offsets : 0);
         if (!status && f->delta_pitch) {
             // Standard plans all have D3D12-aligned rows. Keep custom widths valid, too.
             const size_t row = size_t(wp) * 4;

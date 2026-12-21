@@ -71,6 +71,8 @@ struct TestFsr {
     ffxCreateContextDescUpscale up{};
     bool multiple = false;
     bool intermittent = false;
+    bool depth_gap = false;
+    unsigned dispatch_index = 0;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> unused_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> unused_list;
 
@@ -125,13 +127,15 @@ struct TestFsr {
         intermittent = GetFileAttributesW(L"intermittent-fsr.test") != INVALID_FILE_ATTRIBUTES;
         if (intermittent) {
             if (real || !create_targets(device, m)) return false;
+            depth_gap = GetFileAttributesW(L"depth-gap.test") != INVALID_FILE_ATTRIBUTES;
             // Model a successful recording for which the presenter never sees a submission.
             if (GetFileAttributesW(L"unsubmitted-fsr.test") != INVALID_FILE_ATTRIBUTES) {
                 if (multiple || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&unused_allocator))) ||
                     FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, unused_allocator.Get(), nullptr,
                                                      IID_PPV_ARGS(&unused_list))) || FAILED(unused_list->Close())) return false;
             }
-            std::printf("intermittent FSR: %s on even Present IDs\n", unused_list ? "unsubmitted" : multiple ? "multiple" : "single");
+            if (depth_gap) std::puts("intermittent FSR: depth-gap on a continuous stream");
+            else std::printf("intermittent FSR: %s on even Present IDs\n", unused_list ? "unsubmitted" : multiple ? "multiple" : "single");
         }
         if (GetFileAttributesW(L"scene-ngx.test") != INVALID_FILE_ATTRIBUTES && (!scene || multiple || !ngx.init())) return false;
         if (intel) {
@@ -254,8 +258,19 @@ static bool test_inner_dispatch(ID3D12GraphicsCommandList* list, const BridgeMot
         desc.cameraNear = test_fsr.occlusion ? 1000.0f : 0.1f;
         desc.cameraFar = test_fsr.occlusion ? 0.1f : 1000.0f;
         desc.cameraFovAngleVertical = 1.0f;
+        if (test_fsr.depth_gap) {
+            // Keep motion valid. Start without depth, acquire it, then drop it for a long
+            // interval (absent, then invalid near/far) and again for one isolated frame.
+            const unsigned id = ++test_fsr.dispatch_index;
+            if (id <= 110 || (id >= 121 && id <= 140) || id == 175 || id == 181) desc.depth = {};
+            if (id >= 141 && id <= 160) desc.cameraFar = desc.cameraNear;
+            if (id == 181 || (id >= 191 && id <= 210)) desc.reset = true;
+            if (id >= 241 && id <= 260) desc.output = {};
+        }
     }
-    if (test_fsr.multiple && test_fsr.dispatch(&test_fsr.context, &desc.header) != FFX_API_RETURN_OK) return false;
+    // Present 300 deliberately becomes ambiguous after the first dispatch has applied a valid projection.
+    if ((test_fsr.multiple || test_fsr.dispatch_index == 300) &&
+        test_fsr.dispatch(&test_fsr.context, &desc.header) != FFX_API_RETURN_OK) return false;
     const auto code = test_fsr.dispatch(&test_fsr.context, &desc.header);
     if (code) std::fprintf(stderr, "ffxDispatch returned %u\n", code);
     else if (test_fsr.real && test_fsr.first) std::printf("real FSR dispatch succeeded\n");
